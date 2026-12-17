@@ -1,6 +1,6 @@
 name = "mcpower-report-notify"
 main = "index.ts"
-compatibility_date = "2026-12-01"
+compatibility_date = "2025-06-01"
 # No public URL: only the mcpower-site Pages service binding calls this Worker.
 workers_dev = false
 

@@ -1,17 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildRawEmail, handleReport, type Env } from '../api/report';
-
-// notifyMaintainer dynamically imports cloudflare:email; provide a stand-in so
-// the email-attempt test can run under node. Unused when REPORT_EMAIL is absent.
-vi.mock('cloudflare:email', () => ({
-  EmailMessage: class {
-    constructor(
-      public from: string,
-      public to: string,
-      public raw: string,
-    ) {}
-  },
-}));
+import { handleReport, type Env } from '../api/report';
 
 const VALID = {
   port: 'Python',
@@ -138,36 +126,39 @@ describe('handleReport', () => {
     expect(res.status).toBe(400);
   });
 
-  it('emails the maintainer when a contact is supplied, and still succeeds', async () => {
+  it('hands the contact to the notify Worker when one is supplied, and still succeeds', async () => {
     installFetch({});
-    const send = vi.fn(async () => {});
+    const notify = vi.fn(async (_url: string, _init?: RequestInit) => new Response(null, { status: 204 }));
     const res = await handleReport(
       makeRequest({ ...VALID, email: 'reporter@example.com' }),
-      { ...env, REPORT_EMAIL: { send } },
+      { ...env, REPORT_NOTIFY: { fetch: notify } },
     );
     expect(res.status).toBe(200);
-    expect(send).toHaveBeenCalledOnce();
+    expect(notify).toHaveBeenCalledOnce();
+    const sent = JSON.parse(notify.mock.calls[0][1]?.body as string);
+    expect(sent).toEqual({ email: 'reporter@example.com', issueNumber: 42 });
   });
 
-  it('does not fail the request when the email send throws', async () => {
+  it('does not call the notify Worker without a contact', async () => {
     installFetch({});
-    const send = vi.fn(async () => {
-      throw new Error('email down');
+    const notify = vi.fn(async () => new Response(null, { status: 204 }));
+    const res = await handleReport(makeRequest(VALID), { ...env, REPORT_NOTIFY: { fetch: notify } });
+    expect(res.status).toBe(200);
+    expect(notify).not.toHaveBeenCalled();
+  });
+
+  it('does not fail the request when the notify Worker fails', async () => {
+    installFetch({});
+    const failing = vi.fn(async () => new Response('Send failed', { status: 502 }));
+    const throwing = vi.fn(async () => {
+      throw new Error('binding down');
     });
-    const res = await handleReport(
-      makeRequest({ ...VALID, email: 'reporter@example.com' }),
-      { ...env, REPORT_EMAIL: { send } },
-    );
-    expect(res.status).toBe(200);
-  });
-});
-
-describe('buildRawEmail', () => {
-  it('renders RFC822 headers and keeps the reporter contact out of the issue body', () => {
-    const raw = buildRawEmail('a@x', 'b@y', 'subj', 'reporter@example.com on #42');
-    expect(raw).toContain('From: a@x');
-    expect(raw).toContain('To: b@y');
-    expect(raw).toContain('Subject: subj');
-    expect(raw).toContain('reporter@example.com');
+    for (const fetch of [failing, throwing]) {
+      const res = await handleReport(
+        makeRequest({ ...VALID, email: 'reporter@example.com' }),
+        { ...env, REPORT_NOTIFY: { fetch } },
+      );
+      expect(res.status).toBe(200);
+    }
   });
 });
