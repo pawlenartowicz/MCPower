@@ -91,11 +91,9 @@
   // ANOVA auto-populates every pairwise contrast from the factor levels, so the
   // manual picker is redundant there (and lets users create duplicates); only
   // regression, which has no auto-contrasts, exposes "+ Add contrast".
-  // The engine tests contrasts on OLS only: ANOVA, or regression with a linear
-  // outcome. Mixed is always LMM/GLMM. The adapter drops hidden chips too.
-  const contrastsAllowed = $derived(
-    isAnova || (familyStore.active === 'regression' && familyStore.activeOutcome === 'linear'),
-  );
+  // The engine tests contrasts on linear, binary and count outcomes, not on
+  // mixed models (always LMM/GLMM). The adapter drops hidden chips too.
+  const contrastsAllowed = $derived(isAnova || familyStore.active === 'regression');
   const showAddContrast = $derived(!isAnova && contrastsAllowed && factorVars.length > 0);
 
   // Section gate. ANOVA's box now holds the covariate-tests expander + the

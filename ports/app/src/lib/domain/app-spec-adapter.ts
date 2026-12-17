@@ -582,10 +582,6 @@ export function familyConfigToAppSpec(
       const spec: AppSpec = {
         family: 'logit',
         ...ok,
-        // The engine rejects contrasts for every estimator but OLS, and
-        // TestChooser hides them here; drop chips left over from a linear
-        // outcome. Same override in the poisson and mixed specs.
-        contrasts: [],
         baseline_probability: p,
         // link omitted for logit (default) — keeps existing logit wires byte-identical.
         ...(outcomeKind === 'probit' ? { link: 'probit' as const } : {}),
@@ -608,7 +604,6 @@ export function familyConfigToAppSpec(
       const spec: AppSpec = {
         family: 'poisson',
         ...ok,
-        contrasts: [], // non-OLS: see the logit spec
         baseline_rate: rate,
         ...agqField,
         ...(outcome_options ? { outcome_options } : {}),
@@ -813,7 +808,9 @@ export function familyConfigToAppSpec(
     const spec: AppSpec = {
       family: 'mixed',
       ...ok,
-      contrasts: [], // non-OLS: see the regression logit spec
+      // Mixed models test no contrasts and TestChooser hides them; drop chips
+      // left over from a regression outcome.
+      contrasts: [],
       cluster_name,
       icc: cl.icc,
       cluster_dim,

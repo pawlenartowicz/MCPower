@@ -33,6 +33,7 @@ fn glm_scratch(ws: &mut SimWorkspace) -> GlmScratch<'_> {
         irls_var_diag: &mut ws.irls_var_diag,
         irls_t_sq: &mut ws.irls_t_sq,
         irls_u_scratch: &mut ws.irls_u_scratch,
+        irls_broken: &mut ws.irls_broken,
         irls_xtwx: ws.irls_xtwx.as_mut(),
         irls_xtwz: &mut ws.irls_xtwz,
         irls_l: ws.irls_l.as_mut(),
@@ -291,5 +292,213 @@ fn glm_wald_z_sq_direction_and_ballpark() {
         fit.t_sq[1] > 50.0 && fit.t_sq[1] < 2000.0,
         "z²[β₁] = {} expected in (50, 2000) at n=5000",
         fit.t_sq[1]
+    );
+}
+
+/// `(Xᵀ W X)⁻¹` by Gauss-Jordan with partial pivoting, `W = diag(w)`: an
+/// inverse independent of glmm's Cholesky factor, for the contrast checks.
+fn inv_xtwx(x: &Mat<f64>, w: &[f64]) -> Vec<f64> {
+    let (n, p) = (x.nrows(), x.ncols());
+    let mut a = vec![0.0; p * 2 * p];
+    for r in 0..p {
+        for c in 0..p {
+            a[r * 2 * p + c] = (0..n).map(|i| x[(i, r)] * w[i] * x[(i, c)]).sum();
+        }
+        a[r * 2 * p + p + r] = 1.0;
+    }
+    for col in 0..p {
+        let piv = (col..p)
+            .max_by(|&i, &j| {
+                a[i * 2 * p + col]
+                    .abs()
+                    .total_cmp(&a[j * 2 * p + col].abs())
+            })
+            .unwrap();
+        for k in 0..2 * p {
+            a.swap(col * 2 * p + k, piv * 2 * p + k);
+        }
+        let d = a[col * 2 * p + col];
+        for k in 0..2 * p {
+            a[col * 2 * p + k] /= d;
+        }
+        for r in (0..p).filter(|&r| r != col) {
+            let f = a[r * 2 * p + col];
+            for k in 0..2 * p {
+                a[r * 2 * p + k] -= f * a[col * 2 * p + k];
+            }
+        }
+    }
+    (0..p * p).map(|k| a[(k / p) * 2 * p + p + k % p]).collect()
+}
+
+/// Wald z² of `β_a − β_b` from the GLM fixpoint `beta` on design `x`:
+/// `V = (XᵀWX)⁻¹` with `W = μ(1 − μ)` (logit) or `W = μ` (Poisson log), and
+/// `z² = (β̂_a − β̂_b)² / (V_aa + V_bb − 2 V_ab)`.
+fn wald_contrast_t_sq(x: &Mat<f64>, beta: &[f64], poisson: bool, a: usize, b: usize) -> f64 {
+    let p = x.ncols();
+    let w: Vec<f64> = (0..x.nrows())
+        .map(|i| {
+            let eta: f64 = (0..p).map(|j| x[(i, j)] * beta[j]).sum();
+            if poisson {
+                eta.exp()
+            } else {
+                let mu = 1.0 / (1.0 + (-eta).exp());
+                mu * (1.0 - mu)
+            }
+        })
+        .collect();
+    let v = inv_xtwx(x, &w);
+    let d = beta[a] - beta[b];
+    d * d / (v[a * p + a] + v[b * p + b] - 2.0 * v[a * p + b])
+}
+
+/// `y ~ x1 + f`, `f` three levels (dummies at columns 2 and 3), unclustered.
+fn glm_factor_spec(poisson: bool) -> SimulationSpec {
+    let intercept = if poisson { 0.5 } else { (0.3_f64 / 0.7).ln() };
+    SimulationSpec {
+        n_factor_dummies: 2,
+        factor_n_levels: vec![3],
+        factor_proportions: vec![1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        effect_sizes: vec![intercept, 0.4, 0.3, 0.8],
+        target_indices: vec![1],
+        contrast_pairs: vec![(3, 2)],
+        outcome_kind: if poisson {
+            OutcomeKind::Count
+        } else {
+            OutcomeKind::Binary
+        },
+        estimator: EstimatorSpec::Glm,
+        intercept,
+        ..crate::test_support::base_spec()
+    }
+}
+
+/// The GLM run's contrast slot is the Wald z² of `β_f3 − β_f2` at the fit's
+/// fixpoint, on logit and on Poisson: the same draw refitted from the run's
+/// start, with the variance from an independent dense inverse of `XᵀWX`.
+#[test]
+fn glm_contrast_slot_matches_the_wald_formula() {
+    for poisson in [false, true] {
+        let spec = glm_factor_spec(poisson);
+        let (n, p) = (200usize, 4usize);
+        let (_, stat) = crate::batch::run_batch_st_capture(&spec, &[n as u32], 1, 2137).unwrap();
+        assert_eq!(stat.len(), 2, "one marginal + one contrast slot");
+
+        let mut ws = SimWorkspace::new(n, p, 1, 1, None);
+        generate_sim_data(&spec, 0, 2137, &mut ws).unwrap();
+        let (x, y) = copy_xy(&ws, n, p);
+        let fit = glm_irls_fit(
+            crate::mixed_workspace::glmm_family(spec.outcome_kind, spec.link),
+            f64::NAN,
+            x.as_ref(),
+            &y,
+            &spec.target_indices,
+            Some(&spec.effect_sizes),
+            None,
+            None,
+            glm_scratch(&mut ws),
+        );
+        assert!(fit.converged, "poisson {poisson}: fit must converge");
+        let beta = fit.betas.to_vec();
+        let want = wald_contrast_t_sq(&x, &beta, poisson, 3, 2);
+        assert!(want.is_finite() && want > 0.0);
+        assert!(
+            (stat[1] - want).abs() <= 1e-9 * want,
+            "poisson {poisson}: slot {} vs formula {want}",
+            stat[1]
+        );
+    }
+}
+
+/// Under sparse-factor exclusion the contrast follows the final attempt's
+/// column remap. `y ~ x1 + g + f`: `g` (dummies 2, 3) has a level at 2% of
+/// N = 60, under `factor_min_level_count = 5`, so it is dropped; `f`
+/// (dummies 4, 5) stays and its contrast moves to reduced columns (3, 2).
+/// Every such sim's slot equals the Wald formula on the reduced design, and
+/// a contrast that names one of `g`'s dummies is NaN.
+#[test]
+fn glm_contrast_follows_the_final_attempt() {
+    let intercept = (0.3_f64 / 0.7).ln();
+    let spec = SimulationSpec {
+        n_factor_dummies: 4,
+        factor_n_levels: vec![3, 3],
+        factor_proportions: vec![0.49, 0.49, 0.02, 1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+        effect_sizes: vec![intercept, 0.4, 0.2, 0.2, 0.3, 0.8],
+        target_indices: vec![1],
+        contrast_pairs: vec![(5, 4), (3, 4)],
+        factor_min_level_count: 5,
+        outcome_kind: OutcomeKind::Binary,
+        estimator: EstimatorSpec::Glm,
+        intercept,
+        ..crate::test_support::base_spec()
+    };
+    let (n, p, n_sims) = (60usize, 6usize, 20u32);
+    let (batch, stat) =
+        crate::batch::run_batch_st_capture(&spec, &[n as u32], n_sims, 2137).unwrap();
+    let kept = [0usize, 1, 4, 5];
+    let mut checked = 0;
+    for sim in 0..n_sims as usize {
+        let (code_g, code_f) = (
+            batch.factor_excluded[sim * 2],
+            batch.factor_excluded[sim * 2 + 1],
+        );
+        if code_g == 0 || code_f != 0 || batch.converged[sim] == 0 {
+            continue;
+        }
+        let row = &stat[sim * 3..sim * 3 + 3];
+        assert!(
+            row[2].is_nan(),
+            "sim {sim}: a contrast on a dropped dummy is NaN"
+        );
+
+        let mut ws = SimWorkspace::new(n, p, 1, 2, None);
+        generate_sim_data(&spec, sim as u64, 2137, &mut ws).unwrap();
+        let (x_full, y) = copy_xy(&ws, n, p);
+        let mut x = Mat::<f64>::zeros(n, kept.len());
+        for (rj, &cj) in kept.iter().enumerate() {
+            for i in 0..n {
+                x[(i, rj)] = x_full[(i, cj)];
+            }
+        }
+        // Attempt 0 (sparse exclusion) starts at the kept truth; the
+        // separation-fallback attempt starts cold.
+        let start: Vec<f64> = kept.iter().map(|&c| spec.effect_sizes[c]).collect();
+        // Fit scratch sized to the reduced design.
+        let mut ws_red = SimWorkspace::new(n, kept.len(), 1, 0, None);
+        let fit = glm_irls_fit(
+            crate::mixed_workspace::glmm_family(spec.outcome_kind, spec.link),
+            f64::NAN,
+            x.as_ref(),
+            &y,
+            &[1],
+            (code_g == 1).then_some(&start[..]),
+            None,
+            None,
+            glm_scratch(&mut ws_red),
+        );
+        // The run's slot is glmm's contrast on this refit, through the remap.
+        let mut u = vec![0.0; kept.len()];
+        let kernel = glmm::loop_advanced::glm_contrast_t_sq(&fit, 3, 2, &mut u);
+        assert_eq!(
+            row[1].to_bits(),
+            kernel.to_bits(),
+            "sim {sim} (g code {code_g})"
+        );
+        // And it is the Wald z² of the reduced model. glmm's factor is `XᵀWX`
+        // at the weights of the last solve, one IRLS step before β̂; at the
+        // 1e-12 deviance tolerance that step moves β by about 1e-6 relative, so
+        // the two variances agree to about that.
+        let beta = fit.betas.to_vec();
+        let want = wald_contrast_t_sq(&x, &beta, false, 3, 2);
+        assert!(
+            row[1].is_finite() && (row[1] - want).abs() <= 1e-6 * want,
+            "sim {sim} (g code {code_g}): slot {} vs formula {want}",
+            row[1]
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 1,
+        "no sim dropped g with f kept; the check is vacuous"
     );
 }

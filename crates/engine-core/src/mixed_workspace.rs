@@ -242,7 +242,7 @@ pub fn build_mixed_workspaces(
         _ => n_predictors,
     };
     // Frozen across the batch: `fit_on` asserts nagq, the resolved REML
-    // criterion, parallel_inner and the NUMBER of SE columns match the build.
+    // criterion, the parallelism setting and the NUMBER of SE columns match the build.
     // The SE columns themselves may change per call, so a reduced fit on this
     // workspace may present its remapped target set of the same length. nagq's
     // eligibility backstop ran in validate().

@@ -29,6 +29,7 @@ use crate::spec::{
 };
 use crate::workspace::SimWorkspace;
 use engine_contract::GroupingRelation;
+use faer::Mat;
 
 // Censored Exp(1) at E ≤ EXP_CAP, standardized to exact unit variance; they
 // standardize the Right/LeftSkewed marginals in apply_marginal.
@@ -74,6 +75,18 @@ pub(crate) fn chol_lower(a: &[f64], q: usize) -> Vec<f64> {
         }
     }
     l
+}
+
+/// Column `j` of the design as a contiguous slice. Slice loops vectorize;
+/// the bounds-checked `x[(i, j)]` form does not. An owned faer `Mat` is
+/// column-major, so `try_as_col_major` cannot fail.
+fn x_col(x: &Mat<f32>, j: usize) -> &[f32] {
+    x.col(j).try_as_col_major().unwrap().as_slice()
+}
+
+/// Mutable twin of [`x_col`].
+fn x_col_mut(x: &mut Mat<f32>, j: usize) -> &mut [f32] {
+    x.col_mut(j).try_as_col_major_mut().unwrap().as_slice_mut()
 }
 
 /// Generate one full simulation into `ws.x_full` / `ws.y_full`.
@@ -290,9 +303,7 @@ pub fn generate_sim_data(
     }
 
     // Intercept (column 0) is always 1.0.
-    for i in 0..max_n {
-        ws.x_full[(i, 0)] = 1.0f32;
-    }
+    x_col_mut(&mut ws.x_full, 0)[..max_n].fill(1.0f32);
 
     // Fixed allocation consumes no RNG and its proportions are fixed by the
     // spec, so every sim gets the same cell sequences: the walks (O(cells)
@@ -358,6 +369,12 @@ pub fn generate_sim_data(
         ws.mix_acc[..max_n].fill(0.0);
         for k in 0..=j {
             let l_jk = ws.l_design[(j, k)];
+            // A zero entry (every off-diagonal under an identity correlation)
+            // adds ±0 to an accumulator that starts at +0 and z is finite, so
+            // skipping it leaves every bit unchanged.
+            if l_jk == 0.0 {
+                continue;
+            }
             // Bounds: z_planar is max_n * n_non_factor; k < n_non_factor and
             // max_n is the x_full row count — bounds are consistent by construction.
             let zk = &ws.z_planar[k * max_n..k * max_n + max_n];
@@ -368,20 +385,17 @@ pub fn generate_sim_data(
         }
         let vt = ws.var_types_design[j];
         let param = spec.var_params.get(j).copied().unwrap_or(0.5);
-        if matches!(vt, Distribution::Normal) {
-            for i in 0..max_n {
-                ws.x_full[(i, 1 + j)] = ws.mix_acc[i] as f32;
-            }
-        } else {
+        if !matches!(vt, Distribution::Normal) {
             // f32-narrow then widen mirrors the old read-back from x_full
             // (old code stored acc as f32 then re-read as f64 for apply_marginal).
             for i in 0..max_n {
                 ws.mix_acc[i] = ws.mix_acc[i] as f32 as f64;
             }
             apply_marginal_column(&mut ws.mix_acc[..max_n], vt, param, j, spec);
-            for i in 0..max_n {
-                ws.x_full[(i, 1 + j)] = ws.mix_acc[i] as f32;
-            }
+        }
+        let dst = &mut x_col_mut(&mut ws.x_full, 1 + j)[..max_n];
+        for (d, &a) in dst.iter_mut().zip(&ws.mix_acc[..max_n]) {
+            *d = a as f32;
         }
     }
 
@@ -800,26 +814,43 @@ pub fn generate_sim_data(
     // cluster_sizing for the assembly loop: present whenever cluster.is_some().
     let cluster_sizing = spec.cluster.as_ref().map(|s| &s.sizing);
 
-    for i in 0..max_n {
-        let mut lp_clean = 0.0;
-        let mut lp_eff = 0.0;
-        #[allow(clippy::needless_range_loop)]
-        for j in 0..n_predictors {
-            // `n_predictors == x_full.ncols() == effect_sizes.len() == beta_eff.len()`
-            // (the batch validator enforces the equality), so direct indexing is in
-            // bounds. β_eff was drawn once per sim above — the same per-study effect
-            // applies to every row, so no RNG is consumed here.
-            let xij = ws.x_full[(i, j)] as f64;
-            lp_clean += xij * spec.effect_sizes[j];
-            if use_het_jitter {
-                lp_eff += xij * beta_eff[j];
+    // Linear predictors Xβ (clean) and Xβ_eff (het jitter), one column sweep
+    // each: lp_clean into mix_acc, lp_eff into eta_acc. Every row gets the same
+    // j-ascending adds as a per-row dot product, so the bits match it; the
+    // column form vectorizes. The row loop below reads both slots before it
+    // overwrites them at the same row (hsk's γ·z into mix_acc, η into eta_acc).
+    // `n_predictors == x_full.ncols() == effect_sizes.len() == beta_eff.len()`
+    // (the batch validator enforces the equality). β_eff was drawn once per sim
+    // above, so no RNG is consumed here.
+    ws.mix_acc[..max_n].fill(0.0);
+    if use_het_jitter {
+        ws.eta_acc[..max_n].fill(0.0);
+    }
+    for j in 0..n_predictors {
+        let xj = &x_col(&ws.x_full, j)[..max_n];
+        let b = spec.effect_sizes[j];
+        for (a, &x) in ws.mix_acc[..max_n].iter_mut().zip(xj) {
+            *a += x as f64 * b;
+        }
+        if use_het_jitter {
+            let be = beta_eff[j];
+            for (a, &x) in ws.eta_acc[..max_n].iter_mut().zip(xj) {
+                *a += x as f64 * be;
             }
         }
-        let lp = if use_het_jitter { lp_eff } else { lp_clean };
+    }
+
+    for i in 0..max_n {
+        let lp_clean = ws.mix_acc[i];
+        let lp = if use_het_jitter {
+            ws.eta_acc[i]
+        } else {
+            lp_clean
+        };
 
         if apply_hsk {
-            // Stage the exp argument γ·z into mix_acc (free here — the X column
-            // sweep is done; Binary's η uses eta_acc, no clash); the exp runs as
+            // Stage the exp argument γ·z into mix_acc (this row's lp_clean slot,
+            // already read; Binary's η uses eta_acc, no clash); the exp runs as
             // one SIMD column pass after this loop, the residual scaling and the
             // y assembly follow it.
             let driver_i = match hsk_driver {
@@ -899,7 +930,7 @@ pub fn generate_sim_data(
         // mult_i = exp(γ·z_i)·hsk_inv_norm via the owned SIMD exp (≤1 ULP of the
         // old libm .exp() — result-moving, rides the golden campaign), then the
         // same per-element scale-and-narrow as the old in-loop form.
-        glmm::simd_transcendental::exp_fill(&mut ws.mix_acc[..max_n]);
+        crate::simd_math::exp_fill(&mut ws.mix_acc[..max_n]);
         for i in 0..max_n {
             let mult = ws.mix_acc[i] * hsk_inv_norm;
             ws.residuals[i] = (ws.residuals[i] as f64 * mult.sqrt()) as f32;
@@ -917,7 +948,7 @@ pub fn generate_sim_data(
                 // gap, ~2⁻⁵²/row; formally result-moving, rides the golden
                 // campaign). Probit skips this: its η IS the latent threshold the
                 // N(0,1) residual is compared against below.
-                glmm::simd_transcendental::sigmoid_fill(&mut ws.eta_acc[..max_n]);
+                crate::simd_math::sigmoid_fill(&mut ws.eta_acc[..max_n]);
             }
             for i in 0..max_n {
                 // Logit: residuals = Uniform, eta_acc = σ(η) ⇒ Bernoulli(σ(η)).
@@ -935,7 +966,7 @@ pub fn generate_sim_data(
             // λ_i = exp(η_i) via the owned SIMD exp (same kernel the hsk pass
             // uses); y_i = Q(z_i; λ_i) by fixed-draw inverse-CDF. residuals[i]
             // holds the pre-drawn N(0,1).
-            glmm::simd_transcendental::exp_fill(&mut ws.eta_acc[..max_n]);
+            crate::simd_math::exp_fill(&mut ws.eta_acc[..max_n]);
             for i in 0..max_n {
                 ws.y_full[i] = poisson_quantile(ws.residuals[i] as f64, ws.eta_acc[i]) as f32;
             }
@@ -1796,12 +1827,12 @@ fn apply_marginal(
             // u → −ln ≥ 7.6 → min returns the cap, so DIST-08 holds with no extra clamp —
             // don't restructure it away. phi's A&S tail error only matters where
             // Φ(−z) ≥ e^{−EXP_CAP} ≈ 9.5e-4 (|z| ≤ 3.1); beyond that the cap censors anyway.
-            let e = (-glmm::simd_transcendental::ln_owned(phi(-z))).min(EXP_CAP);
+            let e = (-crate::simd_math::ln_owned(phi(-z))).min(EXP_CAP);
             (e - EXP_CENSORED_MEAN) / EXP_CENSORED_STD
         }
         Distribution::LeftSkewed => {
             // Mirror: -RightSkewed(-z). Heavy tail on the left, monotone-increasing in z.
-            let e = (-glmm::simd_transcendental::ln_owned(phi(z))).min(EXP_CAP);
+            let e = (-crate::simd_math::ln_owned(phi(z))).min(EXP_CAP);
             (EXP_CENSORED_MEAN - e) / EXP_CENSORED_STD
         }
         Distribution::HighKurtosis => {
@@ -1847,7 +1878,7 @@ fn apply_marginal_column(
     var_idx: usize,
     spec: &SimulationSpec,
 ) {
-    use glmm::simd_transcendental::phi_fill;
+    use crate::simd_math::phi_fill;
     match dist_type {
         // Caller fast-paths Normal; identity here keeps the dispatch total.
         Distribution::Normal | Distribution::UploadedFactor => {}
@@ -1870,7 +1901,7 @@ fn apply_marginal_column(
                 *z = -*z;
             }
             phi_fill(col);
-            glmm::simd_transcendental::ln_fill(col);
+            crate::simd_math::ln_fill(col);
             for u in col.iter_mut() {
                 let e = (-*u).min(EXP_CAP);
                 *u = (e - EXP_CENSORED_MEAN) / EXP_CENSORED_STD;
@@ -1878,7 +1909,7 @@ fn apply_marginal_column(
         }
         Distribution::LeftSkewed => {
             phi_fill(col);
-            glmm::simd_transcendental::ln_fill(col);
+            crate::simd_math::ln_fill(col);
             for u in col.iter_mut() {
                 let e = (-*u).min(EXP_CAP);
                 *u = (EXP_CENSORED_MEAN - e) / EXP_CENSORED_STD;
@@ -3146,7 +3177,7 @@ mod tests {
                     lp += ws.x_full[(i, j)] as f64 * spec.effect_sizes[j];
                 }
                 let u = ws.cluster_u_draws[ws.cluster_ids[i] as usize] as f64;
-                let p = glmm::loop_advanced::sigmoid_stable(lp + u);
+                let p = crate::simd_math::sigmoid_stable(lp + u);
                 let expected = if (ws.residuals[i] as f64) < p {
                     1.0
                 } else {
@@ -3391,7 +3422,7 @@ mod tests {
         generate_sim_data(&spec, 1, 42, &mut ws).unwrap();
         for i in 0..n {
             let eta = spec.effect_sizes[0] + spec.effect_sizes[1] * ws.x_full[(i, 1)] as f64;
-            let p = glmm::loop_advanced::sigmoid_stable(eta);
+            let p = crate::simd_math::sigmoid_stable(eta);
             let expected = if (ws.residuals[i] as f64) < p {
                 1.0
             } else {
@@ -4713,7 +4744,7 @@ mod tests {
             // n_sl == 1, so cluster_slope_u_draws[g * 1 + 0] == cluster_slope_u_draws[g]
             let u_re = ws.cluster_u_draws[g] as f64
                 + ws.cluster_slope_u_draws[g] as f64 * ws.x_full[(i, 1)] as f64;
-            let p = glmm::loop_advanced::sigmoid_stable(lp + u_re);
+            let p = crate::simd_math::sigmoid_stable(lp + u_re);
             let expect = if (ws.residuals[i] as f64) < p {
                 1.0f32
             } else {

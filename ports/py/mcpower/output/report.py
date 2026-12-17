@@ -397,8 +397,11 @@ class Report:
         if self._kind == "find_sample_size":
             return self._joint_required_n_table(cfg)
         scen = _scenarios(self._result)[0][1]
+        if any_corrected_not_applicable(scen):
+            return (f"Joint significance distribution: {NOT_APPLICABLE} "
+                    "(a test has no corrected power under this correction)")
         jd = joint_distribution(
-            scen.get("success_count_histogram_uncorrected", []),
+            scen.get("success_count_histogram_corrected", []),
             scen.get("n_sims", 0),
         )
         if jd is None:

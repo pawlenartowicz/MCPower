@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url';
 
 const __dirname = fileURLToPath(new URL('.', import.meta.url));
 
-// App version for the bug-report link (port=app|wasm&version=…). Each shell owns
-// its own version (§5): wasm reads ports/wasm/package.json, Tauri reads
-// tauri.conf.json. Inlined as __MCPOWER_VERSION__ via define below.
+// App version for the bug-report link (port=app|wasm&version=…). Each shell
+// reads its own version file (the release check keeps both equal to the tag):
+// wasm reads ports/wasm/package.json, Tauri reads tauri.conf.json. Inlined as
+// __MCPOWER_VERSION__ via define below.
 const versionFile =
   process.env['VITE_TARGET'] === 'wasm'
     ? path.resolve(__dirname, '../wasm/package.json')

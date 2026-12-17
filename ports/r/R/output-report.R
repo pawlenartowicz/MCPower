@@ -1250,7 +1250,9 @@
 .report_joint_section <- function(result, meta, kind, cfg) {
   if (identical(kind, "find_sample_size")) return(.report_joint_required_n_table(result, meta, cfg))
   inner0 <- .scenarios(result)[[1]]
-  jd <- .joint_distribution(inner0$success_count_histogram_uncorrected, inner0$n_sims %||% 0)
+  if (.any_corrected_not_applicable(inner0))
+    return("Joint significance distribution: n/a (a test has no corrected power under this correction)")
+  jd <- .joint_distribution(inner0$success_count_histogram_corrected, inner0$n_sims %||% 0)
   if (is.null(jd)) return("Joint significance distribution is unavailable for this result.")
   dec <- cfg$format$joint_table_decimals
   table <- lapply(seq_along(jd$exactly), function(i)

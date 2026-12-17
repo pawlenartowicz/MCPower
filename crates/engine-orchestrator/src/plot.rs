@@ -529,7 +529,7 @@ pub fn sample_size_curve_spec(scenarios: &[PlotScenario], opts: &PlotOptions) ->
 /// datum-rule / series-key pattern must land in both.
 ///
 /// Reads `success_count_histogram_corrected` from each grid point — DELIBERATELY
-/// corrected (the find_power joint display uses uncorrected) so the curve matches
+/// corrected, like the find_power joint table, so the curve matches
 /// the joint required-N table, which is derived from `first_joint_achieved`
 /// (also corrected). Do not "fix" this to uncorrected.
 pub fn joint_detection_curve_spec(scenarios: &[PlotScenario], opts: &PlotOptions) -> String {

@@ -17,17 +17,16 @@ engine-contract = { path = "../engine-contract" }
 # loop_advanced = the unstable scratch-explicit hot-path surface, outside glmm's
 # semver guarantee, so the version is pinned exactly; any bump can move the GLMM
 # goldens and must be deliberate and reviewed.
-glmm = { version = "=0.7.0", default-features = false, features = ["loop_advanced"] }
+glmm = { version = "=0.10.0", default-features = false, features = ["loop_advanced"] }
 # Studentized-range distribution for the Tukey HSD thresholds (the `dist`
 # feature only; no special-function surface is used here).
-commonstats  = { version = "0.3", default-features = false, features = ["dist"] }
+commonstats  = { version = "0.4", default-features = false, features = ["dist"] }
 rayon        = "1.10"
 serde        = { version = "1", features = ["derive"] }
 # Used only by bin/throughput.rs (baseline JSON read/write); already in the
 # workspace tree via engine-contract, so this adds no new compilation unit.
 serde_json   = "1"
 thiserror    = "2"
-thread_local = "1.1"
 
 # Counter-based Philox4x32-10 core extracted from this crate (was src/philox.rs
 # plus the splitmix64/u32_to_unit_f32 leaf helpers in rng.rs). Its output IS the
@@ -35,17 +34,19 @@ thread_local = "1.1"
 # byte-identical to the deleted local copies and golden_rng.rs pins the derived
 # stream, so a version that moved any output bit would break the goldens. The
 # 0.2.x line is frozen (KAT-pinned; 0.2.1 adds `fill_u32` and `key`, used by
-# SimRng and fill_words), so patches inside it are safe; the caret stops below
+# SimRng and fill_words; 0.2.2 adds `fill_u32_inline`, used by fill_words on
+# AVX2), so patches inside it are safe; the caret stops below
 # 0.3.0 so a minor bump is never picked up silently. default-features = false:
 # the no_std, zero-dep core only, not the rand_core RngCore wrapper — keeps the
 # dep graph minimal and wasm-clean.
-rand_philox = { version = "0.2.1", default-features = false }
+rand_philox = { version = "0.2.2", default-features = false }
 
 # Portable SIMD (x86 AVX/AVX-512, wasm simd128, NEON, scalar fallback) for the
-# central-branch normal draw (`rng.rs` `CentralHornerOp`). Already in the tree
-# transitively via faer and glmm; declared direct so engine-core can call it.
-# That kernel is bit-identical to its scalar twin, so the pulp version cannot
-# move its output. The version can move bits inside faer and glmm (instruction
+# central-branch normal draw (`rng.rs` `CentralHornerOp`) and the AVX2 Philox
+# word fill (`rng.rs` `FillWordsOp`). Already in the tree transitively via faer
+# and glmm; declared direct so engine-core can call it. Both kernels are
+# bit-identical to their scalar twins, so the pulp version cannot move their
+# output. The version can move bits inside faer and glmm (instruction
 # set or lane-width choice changes reduction order in the fit and the
 # data-gen transcendentals); the lock files hold that, so a pulp move shows up
 # as a lock diff.
@@ -58,9 +59,12 @@ pulp = "0.22"
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 faer         = { version = "0.24", default-features = false, features = ["std", "linalg"] }
 
-# Non-wasm targets: keep faer's default features (std, rayon, rand, sparse-linalg, npy).
+# Non-wasm targets: no faer defaults either. `rayon`, `rand` and `npy` are unused
+# and pull in a large dependency tree. Without `rayon`, faer's global
+# parallelism is `Par::Seq`; the calls here that read it (`llt()` on p×p
+# correlation matrices) are below faer's blocking size anyway.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-faer         = "0.24"
+faer         = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
 
 [dev-dependencies]
 engine-contract = { path = "../engine-contract", features = ["test-fixtures"] }

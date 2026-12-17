@@ -173,10 +173,29 @@ def test_long_form_has_all_sections():
 
 def test_joint_section_neutral_text_when_histogram_empty():
     rep = _model().find_power(sample_size=120, verbose=False).summary()
-    rep._result["success_count_histogram_uncorrected"] = []
+    rep._result["success_count_histogram_corrected"] = []
     s = str(rep)
     assert "Joint significance distribution is unavailable for this result." in s
     assert "analytical" not in s.lower()
+
+
+def test_joint_section_reads_corrected_histogram():
+    rep = _model().find_power(sample_size=120, correction="bonferroni", verbose=False).summary()
+    n = rep._result["n_sims"]
+    width = len(rep._result["success_count_histogram_corrected"])
+    rep._result["success_count_histogram_uncorrected"] = [n] + [0] * (width - 1)
+    rep._result["success_count_histogram_corrected"] = [0] * (width - 1) + [n]
+    joint_part = str(rep).split("Joint significance distribution")[-1]
+    exactly = [float(v) for v in re.findall(r"^\d+\s+([\d.]+)%", joint_part, re.M)]
+    assert exactly == [0.0] * (width - 1) + [100.0]
+
+
+def test_joint_section_not_applicable_when_corrected_power_missing():
+    rep = _model().find_power(sample_size=120, verbose=False).summary()
+    rep._result["corrected_not_applicable"] = [True] + [False] * (
+        len(rep._result["corrected_not_applicable"]) - 1)
+    s = str(rep)
+    assert "Joint significance distribution: n/a" in s
 
 
 def test_joint_section_has_nonzero_probabilities_in_real_run():

@@ -179,3 +179,27 @@ def test_ep1_mixed_marginal_and_contrast_vector_length():
     assert len(ci_row) == expected_len, (
         f"ci_uncorrected[0] length {len(ci_row)} != expected {expected_len}"
     )
+
+
+def test_contrast_power_on_glm():
+    """A named contrast runs on unclustered logit and Poisson models: the power
+    row has one slot per marginal plus one for the contrast, each in [0, 1]."""
+    for family, setup in (
+        ("logit", lambda m: m.set_baseline_probability(0.3)),
+        ("poisson", lambda m: m.set_baseline_rate(2.0)),
+    ):
+        m = MCPower("y = x1 + group", family=family)
+        m.set_variable_type("group=(factor,0.34,0.33,0.33)")
+        m.set_effects("x1=0.3, group[2]=0.4, group[3]=0.8")
+        setup(m)
+        result = m.find_power(
+            200,
+            target_test="x1, group[2] vs group[3]",
+            n_sims=50,
+            seed=2137,
+            verbose=False,
+        )
+        assert len(result["contrast_pairs"]) == 1, family
+        row = result["power_uncorrected"][0]
+        assert len(row) == len(result["target_indices"]) + 1, family
+        assert all(0.0 <= v <= 1.0 for v in row), (family, row)

@@ -1,9 +1,20 @@
 # Changelog
 
 All notable user-facing changes to MCPower are recorded here. The format
-follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Each language
-port keeps its own version, so a version listed here may reach Python, R, the
-desktop app, and the web app on different dates.
+follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Python, R, the
+desktop app and the web app release together under one version.
+
+## [1.6.1] — 2026-12-17
+
+### Added
+- **Named contrasts on binary and count models.** A named pairwise contrast such as `("treatment[B]", "treatment[A]")` now runs on logit, probit and Poisson models without clustering, tested with a Wald *z*. The app and web app show the contrast picker for these outcomes. Mixed models still refuse contrasts, and post-hoc comparisons stay linear-only.
+
+### Changed
+- **Fits come from glmm 0.10.0** (was 0.7.0). Most results move by round-off. Satterthwaite df of linear mixed models now come from exact derivatives, so they no longer depend on a finite-difference step; most move by less than 1e-4. A mixed model too large for the sparse factorization now stops with an error naming the sample size.
+- **Faster data generation** on linear and binary models (4–17% faster per run in the benchmark cases), with identical results.
+
+### Fixed
+- **The find-power joint significance distribution now applies the multiple-testing correction.** The app's Joint dist tab and the Python and R long reports showed it uncorrected. A test with no corrected power under the chosen correction shows n/a.
 
 ## [1.6.0]
 

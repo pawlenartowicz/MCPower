@@ -8,11 +8,14 @@ pass/fail gate.
 
 ## The cases — `cases.json`
 
-`cases.json` is the single source of cases, read by `harness.R`. Seventeen designs
+`cases.json` is the single source of cases, read by `harness.R`. Eighteen designs
 across four families (`ols`, `logit`, `lme`, `glmm`). `lme_ex2` is a random
 intercept and slope design with a cluster-level binary predictor and 60 clusters.
 `lme_crossed` crosses 20 subjects with 10 items (a second grouping in `crossed`)
 and is agreement-only (`benchmark: false`), so the speed benchmark skips it.
+`glm_contrast` is a logit model with a named contrast between two levels of a
+three-level factor (target `f[3] vs f[2]`); it is agreement-only, and only
+MCPower and `loop_best` score its contrast.
 `glmm_multislope` is benchmark-only (`agreement: false`): glmer warns on 8–58% of
 its fits over the grid, and the loop counts a fit that warns as failed.
 Each case names its `targets` and the dedicated tool
@@ -25,7 +28,8 @@ Every reference applies MCPower's default decision rule, so all tiers estimate
 the same quantity:
 
 - OLS: *t* at the residual df *n − (P + 1)*.
-- Logit GLM: Wald *z*.
+- Logit GLM: Wald *z*. A named contrast `a vs b`: Wald *z* of β_a − β_b, with
+  variance V_aa + V_bb − 2 V_ab from the same fit.
 - LMM without a random slope, and GLMM: the Wald statistic against a *t* at
   the between-within df.
   A target that varies within clusters: *n − (P + 1) − (g − p_between)*, with
@@ -127,7 +131,7 @@ tier detects only gross errors (about 10 points).
 
 | file | role |
 |------|------|
-| `cases.json` | the 17 cases + per-family defaults (single source) |
+| `cases.json` | the 18 cases + per-family defaults (single source) |
 | `harness.R` | R harness: runs MCPower, the loops and the tools; CLI |
 | `loops_r.R` | R reference loops (naive + best) |
 | `tools_r.R` | dedicated-tool adapters: simr, Superpower, simglm |

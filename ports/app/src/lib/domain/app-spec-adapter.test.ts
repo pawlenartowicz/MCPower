@@ -500,7 +500,7 @@ describe('familyConfigToAppSpec — Mixed', () => {
     expect(spec.parsed_formula.predictors).toEqual(['x']); // (1|school) stripped
   });
 
-  it('drops contrasts (the engine tests them on OLS only)', () => {
+  it('drops contrasts (mixed models test none)', () => {
     const cfg = defaultFamilyConfig('mixed');
     cfg.formula = 'y ~ x + (1|school)';
     cfg.effects = [{ name: 'x', value: 0.5 }];
@@ -1091,17 +1091,16 @@ describe('familyConfigToAppSpec — Regression entrypoint + outcome toggle', () 
     expect(errors.join(' ')).toMatch(/baseline/i);
   });
 
-  it('contrasts reach the wire for a linear outcome only (engine tests them on OLS only)', () => {
+  it('contrasts reach the wire unchanged for linear, binary and count outcomes', () => {
     const cfg = regressionConfig({
       baselineProbability: 0.3,
       baselineRate: 2,
       contrasts: [{ positiveName: 'g[2]', negativeName: 'g[1]', enabled: true }],
     });
-    expect((familyConfigToAppSpec('regression', cfg, 'linear').spec as any).contrasts).toEqual([
-      ['g[2]', 'g[1]'],
-    ]);
-    for (const kind of ['logit', 'probit', 'poisson'] as const) {
-      expect((familyConfigToAppSpec('regression', cfg, kind).spec as any).contrasts).toEqual([]);
+    for (const kind of ['linear', 'logit', 'probit', 'poisson'] as const) {
+      expect((familyConfigToAppSpec('regression', cfg, kind).spec as any).contrasts).toEqual([
+        ['g[2]', 'g[1]'],
+      ]);
     }
   });
 });

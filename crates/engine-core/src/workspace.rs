@@ -239,6 +239,8 @@ pub struct SimWorkspace {
     pub irls_t_sq: Vec<f64>,
     /// length `P` — forward-solve scratch for the per-target var_diag.
     pub irls_u_scratch: Vec<f64>,
+    /// length `P` — the IRLS QR's broken-column mask, written by the fit.
+    pub irls_broken: Vec<bool>,
     /// `P × P` — accumulator for X'WX (lower triangle).
     pub irls_xtwx: Mat<f64>,
     /// length `P` — RHS X'Wz for the normal-eq solve.
@@ -301,7 +303,7 @@ pub struct SimWorkspace {
     /// and invariant across sims.
     pub mixed_ids: Vec<glmm::GroupIds>,
     /// The frozen `fit_on` options for `mixed`. `fit_on` asserts nagq, the REML
-    /// criterion, parallel_inner and the number of SE columns match the build,
+    /// criterion, the parallelism setting and the number of SE columns match the build,
     /// so every hot-path call presents exactly this value.
     pub mixed_opts: glmm::FitOptions,
     /// Row-major `n × p` f64 design scratch for `fit_on`, capacity
@@ -412,6 +414,7 @@ impl SimWorkspace {
             irls_var_diag: vec![0.0; n_predictors],
             irls_t_sq: vec![0.0; n_predictors],
             irls_u_scratch: vec![0.0; n_predictors],
+            irls_broken: vec![false; n_predictors],
             irls_xtwx: Mat::<f64>::zeros(n_predictors, n_predictors),
             irls_xtwz: vec![0.0; n_predictors],
             irls_l: Mat::<f64>::zeros(n_predictors, n_predictors),

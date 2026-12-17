@@ -688,11 +688,12 @@ fn prepare_run(
             "posthoc tests are only supported for estimator=Ols".into(),
         ));
     }
-    // Contrasts are Ols-only: the Glm and Mle arms fill only the marginal slots,
-    // and glmm's loop-tier view exposes no Cov(β̂) to build a contrast from.
-    if !spec.contrast_pairs.is_empty() && spec.estimator != EstimatorSpec::Ols {
+    // Contrasts are tested on OLS and on the unclustered GLM. The mixed arms
+    // (Mle, and Glm with a cluster) fill only the marginal slots.
+    let glm_unclustered = spec.estimator == EstimatorSpec::Glm && spec.cluster.is_none();
+    if !spec.contrast_pairs.is_empty() && spec.estimator != EstimatorSpec::Ols && !glm_unclustered {
         return Err(EngineError::InvalidSpec(
-            "contrasts are only supported for estimator=Ols".into(),
+            "contrasts are only supported for linear and unclustered binary or count models".into(),
         ));
     }
     if sample_sizes.is_empty() {
@@ -876,6 +877,9 @@ fn new_sim_workspace(spec: &SimulationSpec, sample_sizes: &[u32]) -> SimWorkspac
     // so the extra tail is inert there.
     ws.lme_joint_rhs
         .resize(n_predictors_total.max(n_targets), 0.0);
+    // The GLM arm writes marginals + contrasts through this scratch, likewise.
+    ws.compact_t_sq_scratch
+        .resize(n_predictors_total.max(n_targets), 0.0);
     // One `fit_on` workspace + ids per grid point; `None` for OLS /
     // unclustered GLM. Bound before the assignment so the `&ws.*` id borrows
     // end before `ws.mixed*` is written.
@@ -1044,6 +1048,44 @@ pub fn curvature_hint_parts(
             })
         })
         .collect())
+}
+
+/// A contrast pair `(p, n)` on the fitted columns through `col_remap`
+/// (full-model column → reduced column, `-1` = dropped); `None` when either
+/// side was dropped.
+fn remap_pair(col_remap: &[i32], p: u32, n: u32) -> Option<(u32, u32)> {
+    let (rp, rn) = (col_remap[p as usize], col_remap[n as usize]);
+    (rp >= 0 && rn >= 0).then_some((rp as u32, rn as u32))
+}
+
+/// Each named contrast's Wald z² on a GLM fit, in `pairs` order, through the
+/// fit's column remap (`None` = the full model). A pair with either side
+/// dropped is NaN (not significant), as on OLS. `scratch` is length ≥ the
+/// fit's p and must not be borrowed by `fit`. Empty `pairs` allocates nothing.
+fn glm_contrasts_t_sq(
+    fit: &glmm::loop_advanced::GlmFitView<'_>,
+    pairs: &[(u32, u32)],
+    col_remap: Option<&[i32]>,
+    scratch: &mut [f64],
+) -> Vec<f64> {
+    pairs
+        .iter()
+        .map(|&(p, n)| {
+            col_remap
+                .map_or(Some((p, n)), |r| remap_pair(r, p, n))
+                .map_or(f64::NAN, |(p, n)| {
+                    glmm::loop_advanced::glm_contrast_t_sq(fit, p, n, scratch)
+                })
+        })
+        .collect()
+}
+
+/// A mixed-model fit glmm refuses (a random-effect pattern too large for its
+/// sparse factorization). The refusal depends on the design's size at N, not
+/// on the draw, so every draw at that N would fail the same way: the run stops
+/// instead of reporting a power made only of failed fits.
+pub(crate) fn mixed_fit_error(n: usize, e: glmm::FitError) -> EngineError {
+    EngineError::InvalidSpec(format!("the mixed model cannot be fitted at N = {n}: {e}"))
 }
 
 /// Per-sim body shared by `run_batch` (parallel) and `run_batch_st` (serial).
@@ -1585,124 +1627,125 @@ fn run_one_sim(
                     }
                 }
 
-                let (targets_fit, view): (&[u32], glmm::loop_advanced::FitView) =
-                    if !needs_reduced_fit {
-                        // `fit_on` takes row-major x[i·p + j]; `x_full_f64` is
-                        // column-major faer, so materialize this draw's design into
-                        // the row-major scratch first (a per-draw n×p copy — a
-                        // settled decision).
-                        for i in 0..n_usize {
-                            for j in 0..p {
-                                ws.x_rowmajor[i * p + j] = ws.x_full_f64[(i, j)];
-                            }
+                let (targets_fit, view): (
+                    &[u32],
+                    Result<glmm::loop_advanced::FitView, glmm::FitError>,
+                ) = if !needs_reduced_fit {
+                    // `fit_on` takes row-major x[i·p + j]; `x_full_f64` is
+                    // column-major faer, so materialize this draw's design into
+                    // the row-major scratch first (a per-draw n×p copy — a
+                    // settled decision).
+                    for i in 0..n_usize {
+                        for j in 0..p {
+                            ws.x_rowmajor[i * p + j] = ws.x_full_f64[(i, j)];
                         }
-                        // Truth start under the scenario's `truth_start` assumption:
-                        // seed the optimizer at the DGP-truth [β | θ] (well-behaved
-                        // estimation) or start blind. NOT a speed knob — the MLE is
-                        // start-sensitive, so warm vs cold can converge to different
-                        // optima; that is the assumption's whole point. LMM ignores
-                        // the β start (start-independent in β); it threads only θ.
-                        // MIRRORS introspect::fit_provided_data's general arm — hot
-                        // loop and debug path must derive the same hint; change
-                        // together. (introspect fits one dataset, no grid, so
-                        // `has_prev` is never set there — the mirror holds for the
-                        // first-point/cold/truth start only.)
-                        //
-                        // Grid-sequential warm start: after the first converged grid
-                        // point, override θ with the carried θ̂ (same population θ, so
-                        // θ̂(N_{k-1}) is near-optimal for N_k). The fit threads the FULL
-                        // θ̂ vech as its start: the diagonal Cholesky entries are clamped
-                        // to THETA_TRUTH_FLOOR = 0.01 (glmm's lmm/mod.rs), the
-                        // off-diagonal entries pass through verbatim, so a negative
-                        // correlation start is kept (the floor is diagonal-only).
-                        // β stays as this site builds it (LMM ignores it anyway).
-                        let theta = if ws.has_prev {
-                            ws.theta_carry.clone()
-                        } else {
-                            crate::mixed_workspace::truth_theta(cluster)
-                        };
-                        let start = (ws.has_prev || spec.scenario.truth_start)
-                            .then(|| glmm::StartValues::new(spec.effect_sizes.clone(), theta));
-                        // The curvature hint describes the deviance near its
-                        // optimum, so only a fit that starts near it (truth or
-                        // carried θ̂) reads it. From the blind start it costs a
-                        // slope LMM evaluations at a single N (17 → 18–19 per
-                        // fit) where a truth start saves them (10.7 → 8.4).
-                        let hint = start
-                            .as_ref()
-                            .and_then(|_| hints.get(n_idx).and_then(Option::as_ref));
-                        // `Data` only borrows the two slices (no copy); the
-                        // workspace fits the rows of the ids it was built with.
-                        let data = glmm::Data::new(
-                            &ws.x_rowmajor[..n_usize * p],
-                            &ws.y_full_f64[..n_usize],
-                            n_usize,
-                            p,
-                        );
-                        let view = glmm::loop_advanced::fit_on_hinted(
-                            &mut ws.mixed[n_idx],
-                            &data,
-                            start.as_ref(),
-                            hint,
-                            &ws.mixed_opts,
-                        );
-                        (&spec.target_indices[..], view)
+                    }
+                    // Truth start under the scenario's `truth_start` assumption:
+                    // seed the optimizer at the DGP-truth [β | θ] (well-behaved
+                    // estimation) or start blind. NOT a speed knob — the MLE is
+                    // start-sensitive, so warm vs cold can converge to different
+                    // optima; that is the assumption's whole point. LMM ignores
+                    // the β start (start-independent in β); it threads only θ.
+                    // MIRRORS introspect::fit_provided_data's general arm — hot
+                    // loop and debug path must derive the same hint; change
+                    // together. (introspect fits one dataset, no grid, so
+                    // `has_prev` is never set there — the mirror holds for the
+                    // first-point/cold/truth start only.)
+                    //
+                    // Grid-sequential warm start: after the first converged grid
+                    // point, override θ with the carried θ̂ (same population θ, so
+                    // θ̂(N_{k-1}) is near-optimal for N_k). The fit threads the FULL
+                    // θ̂ vech as its start: the diagonal Cholesky entries are clamped
+                    // to THETA_TRUTH_FLOOR = 0.01 (glmm's lmm/mod.rs), the
+                    // off-diagonal entries pass through verbatim, so a negative
+                    // correlation start is kept (the floor is diagonal-only).
+                    // β stays as this site builds it (LMM ignores it anyway).
+                    let theta = if ws.has_prev {
+                        ws.theta_carry.clone()
                     } else {
-                        // Cold path: build a one-shot reduced-spec `FitWorkspace` and
-                        // `fit_on` it — a per-fit allocation, same cost profile as the
-                        // retired reduced fit. The reduced design keeps every row
-                        // (only columns shrink), so the RE level ids are unchanged:
-                        // reuse this grid point's raw (declaration-order) ids, which
-                        // `build_workspace` sizes and reorders for the reduced spec.
-                        let ids = &ws.mixed_ids[n_idx];
-                        // Reduced row-major design (n × p_red) — copy the kept columns.
-                        let mut red_x = vec![0.0f64; n_usize * p_red];
-                        for i in 0..n_usize {
-                            for (rj, &cj) in excl_kept_cols.iter().enumerate() {
-                                red_x[i * p_red + rj] = ws.x_full_f64[(i, cj as usize)];
-                            }
-                        }
-                        // The full random-effect structure, each slope remapped to
-                        // its position among the kept columns (the contract keeps
-                        // every slope variable in the test design, and exclusion
-                        // never drops a continuous column).
-                        let (slopes, extra_slopes) =
-                            crate::mixed_workspace::slope_cols_in(spec, &excl_kept_cols);
-                        let model = crate::mixed_workspace::cluster_to_model_spec(
-                            cluster,
-                            glmm::Family::Gaussian,
-                            &slopes,
-                            &extra_slopes,
-                        );
-                        // Its OWN FitOptions: SEs for the reduced target set
-                        // (differs from the hot workspace's frozen opts). wald_se is
-                        // inert for a Gaussian LMM; mirror the batch opts anyway.
-                        let opts_red =
-                            crate::mixed_workspace::fit_options(spec, excl_targets.clone());
-                        // Same RE structure as the full fit, so the same θ truth
-                        // start. β is ignored by the LMM arm.
-                        let theta = crate::mixed_workspace::truth_theta(cluster);
-                        let beta: Vec<f64> = excl_kept_cols
-                            .iter()
-                            .map(|&cj| spec.effect_sizes[cj as usize])
-                            .collect();
-                        let start = spec
-                            .scenario
-                            .truth_start
-                            .then(|| glmm::StartValues::new(beta, theta));
-                        red_ws = Some(glmm::loop_advanced::build_workspace(
-                            &model, ids, n_usize, p_red, &opts_red,
-                        ));
-                        let data =
-                            glmm::Data::new(&red_x, &ws.y_full_f64[..n_usize], n_usize, p_red);
-                        let view = glmm::loop_advanced::fit_on(
-                            red_ws.as_mut().expect("just set"),
-                            &data,
-                            start.as_ref(),
-                            &opts_red,
-                        );
-                        (&excl_targets[..], view)
+                        crate::mixed_workspace::truth_theta(cluster)
                     };
+                    let start = (ws.has_prev || spec.scenario.truth_start)
+                        .then(|| glmm::StartValues::new(spec.effect_sizes.clone(), theta));
+                    // The curvature hint describes the deviance near its
+                    // optimum, so only a fit that starts near it (truth or
+                    // carried θ̂) reads it. From the blind start it costs a
+                    // slope LMM evaluations at a single N (17 → 18–19 per
+                    // fit) where a truth start saves them (10.7 → 8.4).
+                    let hint = start
+                        .as_ref()
+                        .and_then(|_| hints.get(n_idx).and_then(Option::as_ref));
+                    // `Data` only borrows the two slices (no copy); the
+                    // workspace fits the rows of the ids it was built with.
+                    let data = glmm::Data::new(
+                        &ws.x_rowmajor[..n_usize * p],
+                        &ws.y_full_f64[..n_usize],
+                        n_usize,
+                        p,
+                    );
+                    let view = glmm::loop_advanced::fit_on_hinted(
+                        &mut ws.mixed[n_idx],
+                        &data,
+                        start.as_ref(),
+                        hint,
+                        &ws.mixed_opts,
+                    );
+                    (&spec.target_indices[..], view)
+                } else {
+                    // Cold path: build a one-shot reduced-spec `FitWorkspace` and
+                    // `fit_on` it — a per-fit allocation, same cost profile as the
+                    // retired reduced fit. The reduced design keeps every row
+                    // (only columns shrink), so the RE level ids are unchanged:
+                    // reuse this grid point's raw (declaration-order) ids, which
+                    // `build_workspace` sizes and reorders for the reduced spec.
+                    let ids = &ws.mixed_ids[n_idx];
+                    // Reduced row-major design (n × p_red) — copy the kept columns.
+                    let mut red_x = vec![0.0f64; n_usize * p_red];
+                    for i in 0..n_usize {
+                        for (rj, &cj) in excl_kept_cols.iter().enumerate() {
+                            red_x[i * p_red + rj] = ws.x_full_f64[(i, cj as usize)];
+                        }
+                    }
+                    // The full random-effect structure, each slope remapped to
+                    // its position among the kept columns (the contract keeps
+                    // every slope variable in the test design, and exclusion
+                    // never drops a continuous column).
+                    let (slopes, extra_slopes) =
+                        crate::mixed_workspace::slope_cols_in(spec, &excl_kept_cols);
+                    let model = crate::mixed_workspace::cluster_to_model_spec(
+                        cluster,
+                        glmm::Family::Gaussian,
+                        &slopes,
+                        &extra_slopes,
+                    );
+                    // Its OWN FitOptions: SEs for the reduced target set
+                    // (differs from the hot workspace's frozen opts). wald_se is
+                    // inert for a Gaussian LMM; mirror the batch opts anyway.
+                    let opts_red = crate::mixed_workspace::fit_options(spec, excl_targets.clone());
+                    // Same RE structure as the full fit, so the same θ truth
+                    // start. β is ignored by the LMM arm.
+                    let theta = crate::mixed_workspace::truth_theta(cluster);
+                    let beta: Vec<f64> = excl_kept_cols
+                        .iter()
+                        .map(|&cj| spec.effect_sizes[cj as usize])
+                        .collect();
+                    let start = spec
+                        .scenario
+                        .truth_start
+                        .then(|| glmm::StartValues::new(beta, theta));
+                    red_ws = Some(glmm::loop_advanced::build_workspace(
+                        &model, ids, n_usize, p_red, &opts_red,
+                    ));
+                    let data = glmm::Data::new(&red_x, &ws.y_full_f64[..n_usize], n_usize, p_red);
+                    let view = glmm::loop_advanced::fit_on(
+                        red_ws.as_mut().expect("just set"),
+                        &data,
+                        start.as_ref(),
+                        &opts_red,
+                    );
+                    (&excl_targets[..], view)
+                };
+                let view = view.map_err(|e| mixed_fit_error(n_usize, e))?;
                 let diag = view.diagnostics();
                 if sim_id != PILOT_SIM_ID {
                     optim_diag::record_fit(view.n_eval(), diag.converged, diag.boundary_hit == 1);
@@ -2100,8 +2143,8 @@ fn run_one_sim(
                     // Non-reduced uses the frozen batch opts (SEs for
                     // spec.target_indices); the reduced fit needs the reduced target
                     // set, so it presents its own opts. `fit_on` freezes only the
-                    // NUMBER of SE columns (with nagq, the REML criterion and
-                    // parallel_inner), and the remapped set has the same length; the
+                    // NUMBER of SE columns (with nagq, the REML criterion and the
+                    // parallelism setting), and the remapped set has the same length; the
                     // rest matches because both come from `fit_options(spec, ..)`.
                     let opts_red;
                     let opts_ref: &glmm::FitOptions = if test_reduces {
@@ -2127,7 +2170,8 @@ fn run_one_sim(
                         start.as_ref(),
                         hints.get(n_idx).and_then(Option::as_ref),
                         opts_ref,
-                    );
+                    )
+                    .map_err(|e| mixed_fit_error(n_usize, e))?;
 
                     let diag = view.diagnostics();
                     if sim_id != PILOT_SIM_ID {
@@ -2341,6 +2385,7 @@ fn run_one_sim(
                 let mut fit_final_deviance = f64::NAN;
                 let mut fit_final_deviance_null = f64::NAN;
                 let mut fit_final_p_red: usize = n_predictors_total; // reduced count for overall crit
+                let mut fit_final_contrast_t_sq: Vec<f64> = Vec::new(); // in contrast_pairs order
 
                 for attempt in 0..2u8 {
                     let any_excluded = ws.factor_excluded_flags.iter().any(|&c| c != 0);
@@ -2401,9 +2446,8 @@ fn run_one_sim(
                     // fallback refit (attempt 1) stays COLD: the fallback fires
                     // precisely when the dropped effect is extreme, so the
                     // gathered start sits in a saturated region far from the
-                    // reduced-model fixpoint, where IRLS without step-halving
-                    // (v1 parity) overshoots the first step and trips BETA_CAP
-                    // — the cold start preserves the rescue behaviour.
+                    // reduced-model fixpoint, so the refit starts cold rather
+                    // than from it.
                     let beta_start: Option<&[f64]> = if attempt > 0 {
                         None
                     } else if !needs_reduced_fit {
@@ -2423,6 +2467,7 @@ fn run_one_sim(
                         irls_var_diag: &mut ws.irls_var_diag[..t_red],
                         irls_t_sq: &mut ws.irls_t_sq[..t_red],
                         irls_u_scratch: &mut ws.irls_u_scratch[..p_red],
+                        irls_broken: &mut ws.irls_broken[..p_red],
                         irls_xtwx: ws.irls_xtwx.as_mut().submatrix_mut(0, 0, p_red, p_red),
                         irls_xtwz: &mut ws.irls_xtwz[..p_red],
                         irls_l: ws.irls_l.as_mut().submatrix_mut(0, 0, p_red, p_red),
@@ -2455,6 +2500,12 @@ fn run_one_sim(
                         fit_final_deviance = fit.deviance;
                         fit_final_deviance_null = fit.deviance_null;
                         fit_final_p_red = p_red;
+                        fit_final_contrast_t_sq = glm_contrasts_t_sq(
+                            &fit,
+                            &spec.contrast_pairs,
+                            needs_reduced_fit.then_some(&excl_col_remap[..]),
+                            &mut ws.lme_u_scratch,
+                        );
                         break;
                     }
 
@@ -2471,6 +2522,12 @@ fn run_one_sim(
                         fit_final_deviance = fit.deviance;
                         fit_final_deviance_null = fit.deviance_null;
                         fit_final_p_red = p_red;
+                        fit_final_contrast_t_sq = glm_contrasts_t_sq(
+                            &fit,
+                            &spec.contrast_pairs,
+                            needs_reduced_fit.then_some(&excl_col_remap[..]),
+                            &mut ws.lme_u_scratch,
+                        );
                         break;
                     }
                     match included_factor_with_smallest_min_count(
@@ -2490,6 +2547,12 @@ fn run_one_sim(
                             fit_final_deviance = fit.deviance;
                             fit_final_deviance_null = fit.deviance_null;
                             fit_final_p_red = p_red;
+                            fit_final_contrast_t_sq = glm_contrasts_t_sq(
+                                &fit,
+                                &spec.contrast_pairs,
+                                needs_reduced_fit.then_some(&excl_col_remap[..]),
+                                &mut ws.lme_u_scratch,
+                            );
                             break;
                         }
                     }
@@ -2505,20 +2568,23 @@ fn run_one_sim(
                 let unc_slice = &mut unc[row_start..row_end];
                 unc_slice.fill(0);
                 let t_crit_unc = &crit.t_crit_sq_uncorrected[n_idx];
-                let n_targets = spec.target_indices.len();
+                let n_marginals = spec.target_indices.len();
+                let n_targets = n_marginals + spec.contrast_pairs.len();
 
-                // Build full-width t² buffer (length n_targets) with NaN at dropped
-                // target slots, for both unc significance and apply_correction.
-                // compact_t_sq_scratch (length ≥ n_predictors ≥ n_targets) is the
-                // designated scratch for this pattern (mirrors the MLE gather path).
+                // Build full-width t² buffer (marginals then contrasts) with NaN at
+                // dropped target slots, for both unc significance and
+                // apply_correction. compact_t_sq_scratch (sized to n_targets in
+                // `new_sim_workspace`) is the designated scratch for this pattern
+                // (mirrors the MLE gather path).
                 let all_t_sq = &mut ws.compact_t_sq_scratch[..n_targets];
                 all_t_sq.fill(f64::NAN);
                 if fit_final_converged {
                     let any_excluded = ws.factor_excluded_flags.iter().any(|&c| c != 0);
                     let needs_reduced_fit = any_excluded || test_reduces;
+                    all_t_sq[n_marginals..].copy_from_slice(&fit_final_contrast_t_sq);
                     if !needs_reduced_fit {
                         // Hot path: copy marginal t² values directly.
-                        all_t_sq.copy_from_slice(&fit_final_t_sq_buf);
+                        all_t_sq[..n_marginals].copy_from_slice(&fit_final_t_sq_buf);
                     } else {
                         // fit_final_t_sq_buf is compact over kept targets;
                         // scatter back through excl_target_slots.
@@ -2532,9 +2598,9 @@ fn run_one_sim(
                         }
                     }
                 }
-                // Debug stat capture (sample-size index 0 only).
-                // GLM has no contrasts: `all_t_sq` is the per-target row,
-                // NaN where not converged or where the target's factor was excluded.
+                // Debug stat capture (sample-size index 0 only). `all_t_sq` is the
+                // per-target row (marginals then contrasts), NaN where not
+                // converged or where a target's factor was excluded.
                 if n_idx == 0 {
                     if let Some(row) = stat_sink.as_deref_mut() {
                         row.copy_from_slice(all_t_sq);
@@ -2993,7 +3059,7 @@ fn gather_targets(
 
 /// Whether a mixed fit collapsed to its single-level model: every diagonal
 /// variance component pinned at zero (`pinned` is the fit's bitmask, bit `k`
-/// = component `k` in `LmmGroupings::diagonal_theta()` order). Such a fit is
+/// = diagonal variance component `k`, order `[intercept, slope_0, …, extra_1, …]`). Such a fit is
 /// decided against the collapsed crit table (`build_crit_tables`). False for
 /// a partial pin (an intercept variance alive with a slope variance at zero
 /// is still a mixed model). `n_components` counts the diagonal components of
@@ -3514,12 +3580,22 @@ mod tests {
         assert!(matches!(err, EngineError::InvalidSpec(_)));
     }
 
+    /// A clustered logit is a GLMM, whose arm fills only the marginal slots.
     #[test]
-    fn run_batch_rejects_logit_with_contrast() {
+    fn run_batch_rejects_clustered_logit_with_contrast() {
         let mut spec = minimal_logit_spec();
+        spec.cluster = Some(crate::spec::ClusterSpec {
+            sizing: crate::spec::ClusterSizing::FixedClusters { n_clusters: 10 },
+            tau_squared: 0.2,
+            slopes: vec![],
+            extra_groupings: vec![],
+        });
         spec.contrast_pairs = vec![(0, 1)];
         let err = run_batch(&spec, &[200], 10, 42, None).unwrap_err();
-        assert!(matches!(err, EngineError::InvalidSpec(_)));
+        assert!(
+            matches!(&err, EngineError::InvalidSpec(m) if m.contains("contrasts")),
+            "{err:?}"
+        );
     }
 
     /// GLM (unclustered logit) determinism across dispatch: the multi-core
@@ -3601,7 +3677,7 @@ mod tests {
     }
 
     /// GLMM dispatch: a clustered logit (random intercept) routes Glm + cluster
-    /// to `glmm::fit_glmm`, surfaces `n_variance_components == 1`, and writes a
+    /// to glmm's GLMM fit, surfaces `n_variance_components == 1`, and writes a
     /// finite τ̂² for every converged fit.
     #[test]
     fn glm_cluster_batch_runs_and_surfaces_variance_components() {
@@ -6147,6 +6223,58 @@ mod tests {
         );
         // Every converged fit's pinned mask uses only the 2 low bits.
         assert!(batch.pinned_components.iter().all(|&m| m & !0b11 == 0));
+    }
+
+    /// `pinned_components` bit k is diagonal variance component k in the order
+    /// `[primary intercept, primary slopes…, each extra's intercept, its
+    /// slopes…]`, also when an extra grouping has more random-effect columns
+    /// than the primary. Primary `(1 | g)` and crossed extra `(1 + x1 | h)`,
+    /// with the extra's slope variance 0 and both intercept variances 0.5: only
+    /// bit 2 pins often. Any other order puts the frequent pin on another bit.
+    #[test]
+    fn pinned_components_follow_declaration_order_with_a_wider_extra() {
+        use crate::spec::{ClusterSizing, ClusterSpec};
+        use engine_contract::{ColumnId, GroupingRelation, GroupingSpec, SlopeTerm};
+
+        let mut spec = minimal_lme_spec();
+        spec.cluster = Some(ClusterSpec {
+            sizing: ClusterSizing::FixedClusters { n_clusters: 20 },
+            tau_squared: 0.5,
+            slopes: vec![],
+            extra_groupings: vec![GroupingSpec {
+                relation: GroupingRelation::Crossed { n_clusters: 20 },
+                tau_squared: 0.5,
+                slopes: vec![SlopeTerm {
+                    column: ColumnId(0),
+                    variance: 0.0,
+                    corr_with_intercept: 0.0,
+                    corr_with: vec![],
+                }],
+            }],
+        });
+        // x_full column 1 = x1 (col 0 = intercept).
+        spec.extra_slope_cols = vec![vec![1]];
+        let batch = run_batch(&spec, &[400], 100, 2137, None).unwrap();
+        assert_eq!(batch.shape.n_variance_components, 3);
+        let pins = |bit: u32| {
+            batch
+                .pinned_components
+                .iter()
+                .filter(|&&m| (m >> bit) & 1 == 1)
+                .count()
+        };
+        assert!(
+            pins(2) >= 20,
+            "extra slope pinned in {} of 100 fits",
+            pins(2)
+        );
+        assert!(
+            pins(0) + pins(1) <= 5,
+            "intercept bits pinned {} and {} times",
+            pins(0),
+            pins(1)
+        );
+        assert!(batch.pinned_components.iter().all(|&m| m & !0b111 == 0));
     }
 
     /// A clustered GLMM fit whose endpoint admits no fixed-effect covariance

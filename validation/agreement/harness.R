@@ -166,9 +166,11 @@ run_loop <- function(case, kind, n, n_sims, seed) {
   fn <- LOOPS[[fam]][[kind]]
   if (is.null(fn)) stop(sprintf("%s: no %s loop for %s", case$id, kind, fam))
   out <- fn(case, n, n_sims, seed)
-  p <- as.numeric(out$power)
+  spec <- loop_design(case)
+  p <- c(as.numeric(out$power), as.numeric(out$contrast))
   names(p) <- rep("", length(p))
-  names(p)[loop_design(case)$targets] <- case$targets
+  names(p)[spec$targets] <- names(spec$targets)
+  if (length(spec$contrasts)) names(p)[length(out$power) + seq_along(spec$contrasts)] <- names(spec$contrasts)
   attr(p, "failed") <- n_sims - out$converged   # read by record()
   p
 }
@@ -180,10 +182,14 @@ glmm_wald_se <- function(case) if (identical(case$family, "glmm")) "hessian" els
 
 run_mcpower_find_power <- function(case, n, n_sims, seed) {
   m <- build_model(case)
+  # A case with a named contrast ("a vs b") passes its targets as target_test,
+  # so MCPower tests exactly those; power is then marginals, then contrasts.
+  contrasts <- case$targets[grepl(" vs ", case$targets, fixed = TRUE)]
+  tt <- if (length(contrasts)) paste(case$targets, collapse = ", ") else NULL
   r <- m$find_power(sample_size = n, n_sims = n_sims, seed = seed, wald_se = glmm_wald_se(case),
-                    progress_callback = FALSE, verbose = FALSE)
+                    target_test = tt, progress_callback = FALSE, verbose = FALSE)
   p <- as.numeric(r$power_uncorrected[[1]])
-  names(p) <- attr(r, "mcpower_meta")$effect_names[unlist(r$target_indices)]   # engine coefficient order
+  names(p) <- c(attr(r, "mcpower_meta")$effect_names[unlist(r$target_indices)], contrasts)   # engine coefficient order
   attr(p, "failed") <- as.integer(round(n_sims * (1 - r$convergence_rate[[1]])))   # read by record()
   p
 }

@@ -1,0 +1,10 @@
+name = "mcpower-report-notify"
+main = "index.ts"
+compatibility_date = "2026-12-01"
+# No public URL: only the mcpower-site Pages service binding calls this Worker.
+workers_dev = false
+
+# No destination restriction here: the recipient is the MAINTAINER_EMAIL secret,
+# which must be a verified Email Routing destination address.
+[[send_email]]
+name = "SEND_EMAIL"

@@ -2,7 +2,7 @@ import { defineConfig, devices } from '@playwright/test';
 
 // E2E_BROWSERS selects which browser projects run (comma-separated subset of
 // chromium,firefox,webkit). Default chromium-only keeps every existing caller —
-// ci.yml's `app` job and app-cross-platform — byte-unaffected; release-web sets
+// ci.yml's `app` job and app-cross-platform — byte-unaffected; release.yml sets
 // E2E_BROWSERS=firefox,webkit for its cross-browser UI gate.
 const E2E_BROWSERS = (process.env['E2E_BROWSERS'] ?? 'chromium').split(',');
 

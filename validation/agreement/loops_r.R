@@ -121,7 +121,12 @@ loop_design <- function(case) {
     kv <- strsplit(trimws(part), "=")[[1]]
     beta[col_of(kv[1])] <- as.numeric(kv[2])
   }
-  targets <- vapply(case$targets, col_of, integer(1))
+  # A target "a vs b" is a named contrast β_a − β_b; the rest are marginals.
+  is_contrast <- grepl(" vs ", case$targets, fixed = TRUE)
+  targets <- vapply(case$targets[!is_contrast], col_of, integer(1))
+  contrasts <- lapply(strsplit(case$targets[is_contrast], " vs ", fixed = TRUE),
+                      function(s) c(col_of(s[1]), col_of(s[2])))
+  names(contrasts) <- case$targets[is_contrast]
 
   # Random-slope design columns (1-based), via the same name->column map as the
   # fixed effects. Slopes are on continuous predictors, which
@@ -161,7 +166,8 @@ loop_design <- function(case) {
 
   list(n_cont = n_cont, cont_names = cont, pair_terms = pair_terms, fac_names = fac_names,
        proportions = proportions, n_dummies_of = n_dummies_of,
-       interactions = interactions, beta = beta, targets = targets, chol = chol_mat,
+       interactions = interactions, beta = beta, targets = targets, contrasts = contrasts,
+       chol = chol_mat,
        slope_cols = slope_cols, cluster_level_facs = cl_facs, cluster_level_cols = cluster_level_cols)
 }
 
@@ -306,7 +312,9 @@ loop_best_pool <- function(chunk_fn, case, n, n_sims, seed) {
   t_rej  <- Reduce(`+`, lapply(parts, `[[`, "t_rej"))
   f_rej  <- Reduce(`+`, lapply(parts, `[[`, "f_rej"))
   usable <- Reduce(`+`, lapply(parts, `[[`, "usable"))
-  list(power = t_rej / n_sims, joint = f_rej / n_sims, converged = usable)
+  c_rej  <- Reduce(`+`, lapply(parts, function(p) p$c_rej %||% integer(0)))
+  list(power = t_rej / n_sims, joint = f_rej / n_sims, converged = usable,
+       contrast = c_rej / n_sims)
 }
 
 # ---------------------------------------------------------------------------
@@ -409,6 +417,7 @@ glm_best_chunk <- function(case, n, n_sims, seed) {
 
   t_rej     <- integer(P)
   f_rej     <- 0L
+  c_rej     <- integer(length(spec$contrasts))
   converged <- 0L
 
   for (i in seq_len(n_sims)) {
@@ -438,6 +447,14 @@ glm_best_chunk <- function(case, n, n_sims, seed) {
     se    <- sqrt(diag(V))
     zstat <- coef_fit[-1L] / se[-1L]
     t_rej <- t_rej + as.integer(abs(zstat) > zcrit)
+    # Named contrasts: z = (b_a − b_b) / sqrt(V_aa + V_bb − 2 V_ab), the same
+    # Wald z and critical value as the marginals.
+    for (k in seq_along(spec$contrasts)) {
+      ab <- spec$contrasts[[k]] + 1L
+      zc <- (coef_fit[ab[1]] - coef_fit[ab[2]]) /
+        sqrt(V[ab[1], ab[1]] + V[ab[2], ab[2]] - 2 * V[ab[1], ab[2]])
+      c_rej[k] <- c_rej[k] + as.integer(abs(zc) > zcrit)
+    }
 
     idx   <- TARGETS + 1L
     b     <- coef_fit[idx]
@@ -449,7 +466,7 @@ glm_best_chunk <- function(case, n, n_sims, seed) {
     }
   }
 
-  list(t_rej = t_rej, f_rej = f_rej, usable = converged)
+  list(t_rej = t_rej, f_rej = f_rej, usable = converged, c_rej = c_rej)
 }
 
 glm_best <- function(case, n, n_sims, seed) loop_best_pool(glm_best_chunk, case, n, n_sims, seed)

@@ -20,7 +20,7 @@ on:
       - 'crates/engine-wasm/**'
       - '.github/workflows/app-cross-platform.yml'
   workflow_dispatch:                       # manual / pre-release "run it once"
-  workflow_call:                           # reusable gate for release-app.yml
+  workflow_call:                           # reusable gate for release.yml
 
 concurrency:
   group: app-xplat-${{ github.ref }}

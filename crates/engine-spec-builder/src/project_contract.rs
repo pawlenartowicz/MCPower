@@ -188,8 +188,9 @@ pub fn build_contract(
 ///
 /// # Errors
 /// Propagates from validation, formula parsing, cluster/estimator coupling (`ClusterFamilyMismatch`),
-/// random-slope rejection (`RandomSlopesUnsupported`), post-hoc requests and contrasts on a
-/// model that is not OLS (`PosthocRequiresOls`, `ContrastRequiresOls`), and contract
+/// random-slope rejection (`RandomSlopesUnsupported`), post-hoc requests on a model that
+/// is not OLS (`PosthocRequiresOls`), named contrasts on a mixed model
+/// (`ContrastOnMixedModel`), and contract
 /// validation (`ContractRule` for a rule the user's input broke, `InternalContractValidate`
 /// otherwise).
 pub fn build_contract_with_skeleton(
@@ -302,9 +303,10 @@ fn contract_validation_error(e: engine_contract::ContractError) -> SpecError {
     }
 }
 
-/// Refuse post-hoc requests and named contrasts on a model that is not OLS,
-/// naming the request and the factor's dummies to test instead. The contract
-/// (`PosthocRequiresOls`) and the batch keep their own checks as backstops.
+/// Refuse post-hoc requests on a model that is not OLS, and named contrasts on
+/// a mixed model (the unclustered GLM tests them), naming the request and the
+/// factor's dummies to test instead. The contract (`PosthocRequiresOls`) and
+/// the batch keep their own checks as backstops.
 fn check_posthoc_needs_ols(
     spec: &LinearSpec,
     table: &PredictorTable,
@@ -337,13 +339,15 @@ fn check_posthoc_needs_ols(
             example: dummies(&req.factor).unwrap_or_else(|| req.factor.clone()),
         });
     }
+    if !clustered {
+        return Ok(());
+    }
     if let Some((pos, neg)) = spec.contrast_pairs.first() {
         let factor = pos.split_once('[').map_or(pos.as_str(), |(f, _)| f);
         // A contrast between two non-factor effects (the app allows one)
         // names the two effects themselves.
-        return Err(SpecError::ContrastRequiresOls {
+        return Err(SpecError::ContrastOnMixedModel {
             contrast: format!("{pos} vs {neg}"),
-            model,
             example: dummies(factor).unwrap_or_else(|| format!("{pos}, {neg}")),
         });
     }
@@ -1848,9 +1852,10 @@ mod tests {
         build("y = x1").expect("a fixed-only test_formula builds");
     }
 
-    /// Post-hoc requests and named contrasts are refused on an LMM and a
-    /// GLMM (and an unclustered GLM) with a message naming the request and
-    /// the factor's dummies; OLS builds both.
+    /// Post-hoc requests are refused on an LMM, a GLMM and an unclustered GLM,
+    /// and named contrasts on an LMM and a GLMM, with a message naming the
+    /// request and the factor's dummies. OLS builds both; the unclustered GLM
+    /// builds the contrast.
     #[test]
     fn build_contract_refuses_posthoc_and_contrast_outside_ols() {
         let mut contrast = anova_3level_spec();
@@ -1893,16 +1898,21 @@ mod tests {
                      target_test = '{dummies}'"
                 )
             );
+            if clusters.is_empty() {
+                build_contract(&contrast, kind, None, None, 0.0, clusters)
+                    .expect("an unclustered GLM builds a named contrast");
+                continue;
+            }
             let err = build_contract(&contrast, kind, None, None, 0.0, clusters).unwrap_err();
             assert!(
-                matches!(&err, SpecError::ContrastRequiresOls { contrast: c, model: m, example }
-                    if c == "dose_group[mid] vs dose_group[high]" && m == model && example == dummies),
+                matches!(&err, SpecError::ContrastOnMixedModel { contrast: c, example }
+                    if c == "dose_group[mid] vs dose_group[high]" && example == dummies),
                 "{kind:?}: {err:?}"
             );
             assert!(
                 err.to_string().starts_with(
-                    "contrasts ('dose_group[mid] vs dose_group[high]') are available for OLS \
-                     models only"
+                    "contrasts ('dose_group[mid] vs dose_group[high]') are available for \
+                     linear, binary and count models, not for mixed models"
                 ),
                 "{err}"
             );

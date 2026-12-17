@@ -5,12 +5,13 @@
 //   2. verifies the Turnstile token server-side,
 //   3. opens a public GitHub issue (same field layout as
 //      .github/ISSUE_TEMPLATE/bug_report.yml — keep the two in step),
-//   4. best-effort emails the maintainer the reporter's contact (never written
-//      into the public issue), and
+//   4. best-effort hands the reporter's contact to the notify Worker
+//      (site-functions/notify-worker), which emails it to the maintainer; it is
+//      never written into the public issue, and
 //   5. returns the created issue URL.
 //
 // Secrets live only here (Pages env): GITHUB_TOKEN, TURNSTILE_SECRET, and the
-// optional REPORT_EMAIL send binding. This file holds no secret values.
+// optional REPORT_NOTIFY service binding. This file holds no secret values.
 //
 // PREREQUISITES (maintainer-provisioned, outside the repo):
 //   - GitHub: fine-grained PAT (issues:write on the repo) →
@@ -18,30 +19,28 @@
 //   - Turnstile: widget secret →
 //     `wrangler pages secret put TURNSTILE_SECRET --project-name=mcpower-site`
 //     (and swap the TEST sitekey in web/site/report/index.html for the real one)
-//   - Email (optional): a Cloudflare Email Sending binding named REPORT_EMAIL,
-//     plus a verified sender; replace MAINTAINER_EMAIL / SENDER_EMAIL below.
+//   - Email (optional): a service binding named REPORT_NOTIFY to the
+//     mcpower-report-notify Worker. Pages Functions have no send-email binding,
+//     so the Worker sends the email; its own setup is in notify-worker/index.ts.
 
 const REPO = 'pawlenartowicz/mcpower';
 const GITHUB_API = `https://api.github.com/repos/${REPO}/issues`;
 const TURNSTILE_VERIFY = 'https://challenges.cloudflare.com/turnstile/v0/siteverify';
 
-// REPLACE with the verified maintainer recipient + sender on mcpower.app.
-const MAINTAINER_EMAIL = 'bugs@mcpower.app';
-const SENDER_EMAIL = 'noreply@mcpower.app';
 
 const MAX_BODY_BYTES = 32 * 1024;
 const PORTS = ['Python', 'R', 'Desktop app', 'Web app'];
 const LIMITS = { title: 200, description: 8000, version: 60, os: 120, email: 254 };
 
-/** Cloudflare Email Sending binding (only the `send` we use). */
-interface SendEmail {
-  send(message: unknown): Promise<void>;
+/** Cloudflare service binding (only the `fetch` we use). */
+interface ServiceBinding {
+  fetch(input: string, init?: RequestInit): Promise<Response>;
 }
 
 export interface Env {
   GITHUB_TOKEN: string;
   TURNSTILE_SECRET: string;
-  REPORT_EMAIL?: SendEmail;
+  REPORT_NOTIFY?: ServiceBinding;
 }
 
 interface ReportFields {
@@ -144,36 +143,24 @@ async function createIssue(
   return { url: data.html_url, number: data.number };
 }
 
-/** Minimal RFC 822 message — avoids a MIME dependency for a plaintext notice. */
-export function buildRawEmail(from: string, to: string, subject: string, text: string): string {
-  return [
-    `From: ${from}`,
-    `To: ${to}`,
-    `Subject: ${subject}`,
-    'MIME-Version: 1.0',
-    'Content-Type: text/plain; charset=utf-8',
-    '',
-    text,
-  ].join('\r\n');
-}
-
 /**
  * Best-effort private notice to the maintainer linking the reporter's contact
  * to the issue number. The reporter email is NEVER written into the public
- * issue — it travels only here. A failure is swallowed: the issue already exists.
+ * issue — it travels only here. A failure is logged and swallowed: the issue
+ * already exists.
  */
 async function notifyMaintainer(env: Env, email: string, issueNumber: number): Promise<void> {
-  if (!env.REPORT_EMAIL || !email) return;
+  if (!env.REPORT_NOTIFY || !email) return;
   try {
-    const { EmailMessage } = (await import('cloudflare:email')) as {
-      EmailMessage: new (from: string, to: string, raw: string) => unknown;
-    };
-    const subject = `New MCPower report with contact (issue #${issueNumber})`;
-    const text = `Reporter left contact ${email} on issue #${issueNumber}:\nhttps://github.com/${REPO}/issues/${issueNumber}`;
-    const raw = buildRawEmail(SENDER_EMAIL, MAINTAINER_EMAIL, subject, text);
-    await env.REPORT_EMAIL.send(new EmailMessage(SENDER_EMAIL, MAINTAINER_EMAIL, raw));
+    // The host is ignored: a service binding routes to its Worker by name.
+    const res = await env.REPORT_NOTIFY.fetch('https://report-notify/', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email, issueNumber }),
+    });
+    if (!res.ok) console.error(`maintainer notice failed (issue already filed): ${res.status} ${await res.text()}`);
   } catch (err) {
-    console.error('maintainer email failed (issue already filed):', err);
+    console.error('maintainer notice failed (issue already filed):', err);
   }
 }
 

@@ -17,7 +17,7 @@ use engine_spec_builder::{
     AssignmentKey, AssignmentKind, AssignmentValue, Assignments, KnownNames, VarTypeParams,
     parse_assignments, parse_formula,
 };
-use regex::Regex;
+use regex_lite::Regex;
 use serde_json::{Value, json};
 
 fn corpus_dir() -> PathBuf {

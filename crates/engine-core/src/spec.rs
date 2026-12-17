@@ -905,7 +905,7 @@ pub struct ResultShape {
     /// Diagonal variance components for the Mle path (=
     /// `cluster.n_variance_components()`); 0 otherwise. Sizes
     /// `boundary_rate_per_component` in `EstimatorExtras::Mle`; component order is
-    /// `[intercept, slope_0, …, extra_1, …]` per `LmmGroupings::diagonal_theta()`.
+    /// `[intercept, slope_0, …, extra_1, …]`, glmm's diagonal-θ order.
     pub n_variance_components: u32,
 }
 
@@ -926,10 +926,10 @@ pub struct BatchResult {
     pub boundary_hit: Vec<u8>,
     /// `(n_sims × n_sample_sizes)`, parallel to `boundary_hit`. Bit k set iff
     /// diagonal variance component k was pinned at 0 this fit — k indexes
-    /// `LmmGroupings::diagonal_theta()` order `[intercept, slope_0, …, extra_1, …]`
+    /// glmm's diagonal-θ order `[intercept, slope_0, …, extra_1, …]`
     /// (general lmm path; Brent path writes bit 0 = `boundary_hit == 1`; OLS/Glm
     /// write 0). Unpacked into per-component pin rates by `EstimatorExtras::from_batch`.
-    /// `u64`: mirrors `glmm::{LmmFit,GlmmFit}::pinned_components` (the sparse path's
+    /// `u64`: mirrors glmm's `FitDiagnostics::pinned_components` (the sparse path's
     /// over-envelope component count can exceed the 32-bit ceiling).
     pub pinned_components: Vec<u64>,
     /// `(n_sims × n_sample_sizes)`, parallel to `converged`. Joint Wald-χ²

@@ -282,7 +282,7 @@ pub enum GroupingRelation {
 // The solver's stack buffers (`gid` width `1 + MAX_EXTRA_GROUPINGS`, θ truth-start
 // `tbuf` sized `MAX_PRIMARY_Q*(MAX_PRIMARY_Q+1)/2 + MAX_EXTRA_GROUPINGS`) are
 // HARD ceilings — mirrors those two buffer sizes — change together.
-pub use glmm::consts::{MAX_EXTRA_GROUPINGS, MAX_EXTRA_Q, MAX_PRIMARY_Q};
+pub use glmm::limits::{MAX_EXTRA_GROUPINGS, MAX_EXTRA_Q, MAX_PRIMARY_Q};
 
 impl GroupingRelation {
     /// Levels this grouping contributes to one atom block: the fixed crossed

@@ -61,7 +61,8 @@
           const r = res as PowerResult;
           return {
             label,
-            jd: jointDistribution(r.success_count_histogram_uncorrected, r.n_sims),
+            notApplicable: r.corrected_not_applicable?.some(Boolean) ?? false,
+            jd: jointDistribution(r.success_count_histogram_corrected, r.n_sims),
           };
         })
       : []
@@ -116,7 +117,11 @@
       {#if hasMultipleScenarios}
         <p class="text-sm font-medium text-foreground">{scenario.label}</p>
       {/if}
-      {#if !scenario.jd}
+      {#if scenario.notApplicable}
+        <p class="text-sm text-muted-foreground" data-testid="joint-not-applicable">
+          Joint significance distribution: n/a (a test has no corrected power under this correction)
+        </p>
+      {:else if !scenario.jd}
         <p class="text-sm text-muted-foreground">
           Joint significance distribution is unavailable for this result.
         </p>

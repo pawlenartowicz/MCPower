@@ -1,0 +1,589 @@
+name: Release
+
+# One tag, one release: `vX.Y.Z` ships every port at that version. Python goes to
+# PyPI; the desktop installers and the R binaries go to one GitHub Release (the R
+# binaries are served from it by the Worker at r.mcpower.app, web/r-repo); the
+# web app deploys to mcpower.app.
+#
+# One workflow, not one per port: each port gates on ci.yml, whose concurrency
+# group is keyed on github.ref alone, so several workflows firing on the same tag
+# would cancel each other's CI run. Here ci.yml runs once.
+#
+# TestPyPI goes first: every other publish (GitHub Release, R binaries, PyPI,
+# mcpower.app) waits until the wheels are on test.pypi.org and pass the suite
+# when installed from there.
+#
+# PyPI and TestPyPI trusted publishing match on repo + this workflow's filename
+# (release.yml) + the job's environment (`pypi` / `testpypi`).
+#
+# workflow_dispatch builds the desktop installers without publishing anything (a
+# dry run): every job that publishes runs on a tag only, and tauri-action only
+# builds when it gets no tag.
+
+on:
+  push:
+    tags:
+      - 'v*'
+      - '!v*dev*'
+  workflow_dispatch: {}
+
+# A release run must finish even if a later push lands — never cancel it.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  # ── Gates ────────────────────────────────────────────────────────────────
+  # Full port matrix (Linux), reused from ci.yml.
+  checks:
+    name: Full port matrix (CI)
+    uses: ./.github/workflows/ci.yml
+
+  # Windows + macOS app suite. app-cross-platform is path-filtered to app PRs, so
+  # a tag cut from a commit where it never ran would otherwise ship installers
+  # with no Win/macOS verification.
+  checks-xplat:
+    name: App cross-platform (Win/macOS)
+    uses: ./.github/workflows/app-cross-platform.yml
+
+  # Every port's version file must equal the tag. tauri names the release from
+  # the tag but the installer files from tauri.conf.json, so a missed bump would
+  # otherwise ship v1.2.0 holding MCPower_1.0.0_* assets.
+  version-check:
+    name: Verify tag matches every port version
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check version consistency
+        run: |
+          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+          echo "Tag version: $TAG_VERSION"
+          fail=0
+          check() {
+            echo "$1: $2"
+            if [ "$2" != "$TAG_VERSION" ]; then
+              echo "::error::$1 version ($2) does not match the tag ($TAG_VERSION)"
+              fail=1
+            fi
+          }
+          check Cargo.toml "$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
+          check ports/py/pyproject.toml "$(sed -n 's/^version = "\([^"]*\)".*/\1/p' ports/py/pyproject.toml | head -1)"
+          check ports/r/DESCRIPTION "$(sed -n 's/^[Vv]ersion:[[:space:]]*//p' ports/r/DESCRIPTION)"
+          check ports/app/src-tauri/tauri.conf.json "$(jq -r .version ports/app/src-tauri/tauri.conf.json)"
+          check ports/app/package.json "$(jq -r .version ports/app/package.json)"
+          check ports/wasm/package.json "$(jq -r .version ports/wasm/package.json)"
+          exit $fail
+
+  # Cross-browser UI gate for the web deploy: firefox + webkit only (chromium is
+  # covered by the checks matrix). Mocked engine (VITE_E2E seam): UI/CSS/JS
+  # coverage, not real WASM.
+  e2e-cross:
+    name: Cross-browser e2e (firefox + webkit)
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: ports/app/pnpm-lock.yaml
+      - name: Install
+        working-directory: ports/app
+        run: pnpm install --frozen-lockfile
+      - name: Install Playwright firefox + webkit
+        working-directory: ports/app
+        run: pnpm exec playwright install --with-deps firefox webkit
+      - name: e2e (firefox + webkit)
+        working-directory: ports/app
+        run: pnpm test:e2e
+        env:
+          E2E_BROWSERS: firefox,webkit
+
+  # ── GitHub Release (desktop installers + R binaries) ─────────────────────
+  # Created once, with no assets, and NOT Latest: the downloads page resolves the
+  # installers off /releases/latest (no-JS hrefs + an api.github.com fetch), so
+  # the release becomes Latest only in `mark-latest`, after the installers are
+  # uploaded. The build legs only upload to it; two parallel legs creating it
+  # would race.
+  create-release:
+    name: Create release
+    needs: [checks, version-check, publish-testpypi]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create (or reuse) the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: ${{ github.ref_name }}
+          draft: false
+          prerelease: false
+          make_latest: false
+          body: |
+            Desktop installers for Windows, macOS and Linux, and prebuilt R binaries.
+            R install:  install.packages("mcpower", repos = "https://r.mcpower.app")
+
+  app:
+    name: Build installers (${{ matrix.os }})
+    needs: [checks, checks-xplat, version-check, create-release]
+    # On workflow_dispatch version-check and create-release are skipped (no tag),
+    # hence "did not fail" rather than "succeeded"; the two reusable gates must
+    # be green.
+    if: ${{ always() && needs.checks.result == 'success' && needs.checks-xplat.result == 'success' && !contains(fromJSON('["failure","cancelled"]'), needs.version-check.result) && !contains(fromJSON('["failure","cancelled"]'), needs.create-release.result) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Linux on the older glibc/webkit floor so the bundles run on the widest
+          # range of distros. Bundles: .deb + .rpm only. AppImage is dropped: a
+          # bare AppImage has no execute bit on download and double-clicking can
+          # route it into a disk-image flasher.
+          - os: ubuntu-22.04
+            args: '--bundles deb,rpm'
+          # Bundles: .msi + .exe (NSIS).
+          - os: windows-latest
+            args: ''
+          # Universal binary so one .dmg runs on Apple Silicon + Intel.
+          - os: macos-latest
+            args: '--target universal-apple-darwin'
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same Tauri system-dep list as ci.yml's rust job (webkit2gtk-4.1 is the
+      # Tauri v2 / 22.04 pair).
+      - name: Tauri system deps
+        if: matrix.os == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # The runner's native arch is aarch64; add the Intel slice for the
+      # universal-apple-darwin build.
+      - name: Add x86_64 macOS target
+        if: matrix.os == 'macos-latest'
+        run: rustup target add x86_64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: ports/app/pnpm-lock.yaml
+
+      # tauri-action runs `tauri build` (which runs beforeBuildCommand: pnpm
+      # build), but does NOT install deps — do that here first.
+      - name: Install app deps
+        working-directory: ports/app
+        run: pnpm install --frozen-lockfile
+
+      - uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: ports/app
+          args: ${{ matrix.args }}
+          # On a tag push these name the release create-release made, and the
+          # installers are uploaded to it; on workflow_dispatch they resolve to ''
+          # and tauri-action only builds.
+          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          releaseName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
+          releaseDraft: false
+          prerelease: false
+
+  # The installers are on the release now, so the downloads page can point at it.
+  mark-latest:
+    name: Mark release Latest
+    needs: [app]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Mark Latest
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # Asset names carry the R minor (_R<m>): GitHub's asset namespace is flat, so
+  # the 4.4 and 4.5 builds would otherwise collide on one mcpower_X.Y.Z.zip. The
+  # suffix also tells the Worker which minors this release built.
+  r-build:
+    name: Build R ${{ matrix.plat }} R-${{ matrix.r }}
+    needs: [create-release]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, r: release, plat: win, ext: zip, pkgtype: win.binary }
+          - { os: windows-latest, r: oldrel,  plat: win, ext: zip, pkgtype: win.binary }
+          - { os: macos-latest,   r: release, plat: mac, ext: tgz, pkgtype: mac.binary }
+          - { os: macos-latest,   r: oldrel,  plat: mac, ext: tgz, pkgtype: mac.binary }
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      # extendr on Windows builds the x86_64-pc-windows-gnu target against the
+      # Rtools gcc toolchain that setup-r installs.
+      - name: Add windows-gnu Rust target
+        if: matrix.plat == 'win'
+        shell: bash
+        run: rustup target add x86_64-pc-windows-gnu
+
+      - uses: Swatinem/rust-cache@v2
+
+      # R CMD INSTALL's final step byte-compiles + lazy-loads the package, which
+      # needs every load-time dependency present: the four Imports AND tibble —
+      # the NAMESPACE has `importFrom(tibble, as_tibble)`, so tibble must load even
+      # though it is a Suggests. (knitr's `S3method(knitr::knit_print,…)` is a
+      # delayed registration and is NOT needed at build time.) CRAN serves Win/Mac
+      # binaries, so no compile here. setup-r puts these on .libPaths(), where
+      # `R CMD INSTALL --library=rlib` also looks.
+      - name: Install R dependencies
+        shell: Rscript {0}
+        run: install.packages(c("R6","jsonlite","cli","htmltools","tibble"), repos="https://cloud.r-project.org")
+
+      # Build the platform binary from the FULL checkout (path dep + configs/
+      # resolve because siblings are on disk). --build emits the binary archive
+      # into the CWD; --library keeps it off the runner's default lib.
+      - name: Build binary
+        shell: bash
+        run: |
+          mkdir -p rlib out
+          R CMD INSTALL --build --library="$PWD/rlib" ports/r
+
+      # Detect the R minor (e.g. 4.5) and stage a CRAN-named binary for indexing.
+      # write_PACKAGES must index the file under its CRAN name (mcpower_X.Y.Z.<ext>)
+      # so PACKAGES references the path the Worker reconstructs — the _R<m> suffix
+      # is added only for the flat GitHub asset upload, AFTER indexing.
+      - name: Stage + index
+        id: stage
+        shell: bash
+        run: |
+          VER="${GITHUB_REF#refs/tags/v}"
+          # Backslash-free on purpose: a regex like sub("\\..*",…) loses one
+          # backslash through YAML->bash->Rscript and R then aborts on the illegal
+          # `\.` escape. strsplit(fixed=TRUE) needs no escape. minor "5.1" -> "5".
+          MINOR=$(Rscript -e 'cat(R.version$major, strsplit(R.version$minor, ".", fixed=TRUE)[[1]][1], sep=".")')
+          echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          # The binary archive R CMD INSTALL --build wrote into the CWD:
+          BIN=$(ls mcpower_${VER}*.${{ matrix.ext }})
+          mkdir -p idx
+          cp "$BIN" "idx/mcpower_${VER}.${{ matrix.ext }}"
+          Rscript -e 'tools::write_PACKAGES("idx", type="${{ matrix.pkgtype }}")'
+          # Flat asset names (post-index): binary gets _R<m>; PACKAGES gets .<plat>-<m>
+          cp "idx/mcpower_${VER}.${{ matrix.ext }}" "out/mcpower_${VER}_R${MINOR}.${{ matrix.ext }}"
+          cp "idx/PACKAGES"    "out/PACKAGES.${{ matrix.plat }}-${MINOR}"
+          cp "idx/PACKAGES.gz" "out/PACKAGES.${{ matrix.plat }}-${MINOR}.gz"
+          ls -la out
+
+      - name: Upload assets to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          make_latest: false   # Latest is mark-latest's job, after the installers
+          files: |
+            out/mcpower_${{ steps.stage.outputs.ver }}_R${{ steps.stage.outputs.minor }}.${{ matrix.ext }}
+            out/PACKAGES.${{ matrix.plat }}-${{ steps.stage.outputs.minor }}
+            out/PACKAGES.${{ matrix.plat }}-${{ steps.stage.outputs.minor }}.gz
+
+  # Linux legs run INSIDE a glibc-2.28 container (manylinux_2_28 = AlmaLinux 8), so
+  # they provision R+Rust themselves rather than using r-lib/actions/setup-r. They
+  # emit a binary-as-source tarball: a built package (no src/, NeedsCompilation: no)
+  # served at the CRAN *source* path, which R installs without compiling.
+  #
+  # Unlike Win/Mac, the Worker CANNOT pick a per-minor Linux binary at request time:
+  # R's install User-Agent is a bare `libcurl/X` (no version/platform) and the
+  # /src/contrib path carries no minor. So the one-liner repo serves only the
+  # RELEASE Linux binary; the oldrel tarball is reachable via the manual-download
+  # page (/download/linux/...). Both minors are still built and uploaded here.
+  r-build-linux:
+    name: Build R linux R-${{ matrix.r }}
+    needs: [create-release]
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    container: quay.io/pypa/manylinux_2_28_x86_64
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Pin EXACT patch releases Posit publishes for centos-8; bump on release.
+          - { r: release, rver: '4.5.1', minor: '4.5' }
+          - { r: oldrel,  rver: '4.4.3', minor: '4.4' }
+    steps:
+      - uses: actions/checkout@v4
+
+      # Per-minor R from Posit's centos-8 builds — the DISTRO-SPECIFIC packages,
+      # which link glibc 2.28. (The portable Posit builds need glibc >= 2.34 and
+      # do NOT support RHEL 8 — using those would break the 2.28 floor.) Installs
+      # side-by-side under /opt/R/<rver>; we call that R explicitly so the matrix
+      # minor stays truthful.
+      - name: Install R ${{ matrix.rver }}
+        run: |
+          dnf -y install https://cdn.posit.co/r/centos-8/pkgs/R-${{ matrix.rver }}-1-1.x86_64.rpm
+          /opt/R/${{ matrix.rver }}/bin/R --version
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build binary + index
+        id: stage
+        shell: bash
+        run: |
+          export PATH="/opt/R/${{ matrix.rver }}/bin:$PATH"
+          VER="${GITHUB_REF#refs/tags/v}"
+          MINOR="${{ matrix.minor }}"
+          # All load-time deps must be present for R CMD INSTALL's lazy-load test:
+          # the four Imports AND tibble (NAMESPACE `importFrom(tibble, as_tibble)`
+          # forces it to load even though it is a Suggests). Source install (these
+          # compile) — gcc ships in the manylinux image.
+          Rscript -e 'install.packages(c("R6","jsonlite","cli","htmltools","tibble"), repos="https://cloud.r-project.org")'
+          mkdir -p rlib idx out
+          R CMD INSTALL --build --library="$PWD/rlib" ports/r
+          BIN=$(ls mcpower_${VER}*.tar.gz)
+          # Index the binary under its CRAN *source* name → NeedsCompilation: no
+          # falls out naturally; the _linux_x86_64_R<m> suffix is for the flat
+          # GitHub asset namespace only, added after indexing.
+          cp "$BIN" "idx/mcpower_${VER}.tar.gz"
+          Rscript -e 'tools::write_PACKAGES("idx", type="source")'
+          cp "idx/mcpower_${VER}.tar.gz" "out/mcpower_${VER}_linux_x86_64_R${MINOR}.tar.gz"
+          cp "idx/PACKAGES"    "out/PACKAGES.src-${MINOR}"
+          cp "idx/PACKAGES.gz" "out/PACKAGES.src-${MINOR}.gz"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
+          ls -la out
+
+      - name: Upload assets to the release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          make_latest: false
+          files: |
+            out/mcpower_${{ steps.stage.outputs.ver }}_linux_x86_64_R${{ steps.stage.outputs.minor }}.tar.gz
+            out/PACKAGES.src-${{ steps.stage.outputs.minor }}
+            out/PACKAGES.src-${{ steps.stage.outputs.minor }}.gz
+
+  # ── PyPI ─────────────────────────────────────────────────────────────────
+  #   * abi3 (abi3-py310) means ONE wheel per platform, not a per-Python matrix.
+  #   * The engine crates live OUTSIDE ports/py (pyproject `manifest-path` reaches
+  #     `../../crates`). cibuildwheel mounts only the package dir; maturin-action
+  #     mounts the whole $GITHUB_WORKSPACE, so `../../crates` resolves. Hence
+  #     maturin-action, not cibuildwheel.
+  #   * No sdist: maturin sdist can't bundle the out-of-tree workspace crates
+  #     without extra `[tool.maturin] include` work, and PyPI doesn't require one.
+  py-wheels:
+    name: Build & test wheel (${{ matrix.target }} on ${{ matrix.os }})
+    needs: [checks, version-check]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # One abi3 wheel per platform, built and tested on its own hardware so no
+        # cross-arch wheel ships untested. macOS is Apple Silicon only (aarch64):
+        # the Intel macos-13 runner was retired Dec 2025 — `pip install mcpower`
+        # on an Intel Mac falls back to a source build.
+        include:
+          - { os: ubuntu-latest, target: x86_64, manylinux: '2_28' }
+          - { os: macos-latest,  target: aarch64 }
+          - { os: windows-latest, target: x64 }
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      # Strip `test-bridge` from the release wheel: it stays in pyproject's
+      # default `[tool.maturin] features` so dev CI (`maturin develop`) keeps
+      # building the panic_for_test back-door, but the published wheel must not
+      # carry it. maturin unions CLI features with the pyproject list, so it
+      # cannot subtract — edit the file.
+      - name: Strip test-bridge feature for release build
+        shell: bash
+        run: sed -i.bak 's/, "test-bridge"//' ports/py/pyproject.toml && rm -f ports/py/pyproject.toml.bak
+
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          # manylinux only applies to the Linux build; falls back to `auto`
+          # (a no-op) on the macOS/Windows matrix entries that omit it.
+          manylinux: ${{ matrix.manylinux || 'auto' }}
+          working-directory: ports/py
+          args: --release --out dist
+
+      # Pure-Python zip inspection so the check runs identically on every runner.
+      - name: Verify native extension in wheel
+        shell: bash
+        run: |
+          python - <<'PY'
+          import glob, sys, zipfile
+          wheels = glob.glob("ports/py/dist/*.whl")
+          assert wheels, "no wheel built"
+          for whl in wheels:
+              names = zipfile.ZipFile(whl).namelist()
+              if not any("_engine" in n for n in names):
+                  sys.exit(f"::error::native extension (_engine) missing from {whl}")
+              print(f"  _engine present in {whl}")
+          PY
+
+      # Install and test the BUILT wheel. Run from a scratch dir with an absolute
+      # tests path so `import mcpower` resolves to the installed wheel, never the
+      # ports/py source tree (which has no compiled _engine). The two test-bridge
+      # tests self-skip, so a bridge-less wheel needs no explicit deselection.
+      - name: Test wheel
+        shell: bash
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ports/py/dist/*.whl
+          python -m pip install pytest numpy pandas
+          cd "$RUNNER_TEMP"
+          python -m pytest "$GITHUB_WORKSPACE/ports/py/tests" -v
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          path: ports/py/dist/*.whl
+
+  # TestPyPI gate: publish to test.pypi.org, then install from the index and run
+  # the full suite before the real PyPI publish.
+  publish-testpypi:
+    name: Publish to TestPyPI (gate)
+    needs: [py-wheels]
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+
+    steps:
+      # Checkout FIRST — the smoke step runs the suite from
+      # $GITHUB_WORKSPACE/ports/py/tests; checkout's clean would wipe dist/.
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist/
+
+      - name: Flatten artifacts
+        run: |
+          mkdir -p dist-flat
+          find dist/ -name "*.whl" -exec cp {} dist-flat/ \;
+          echo "Files to upload:"
+          ls -la dist-flat/
+
+      - name: Publish to TestPyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist-flat/
+          # A re-run of the same version must not hard-fail on "file already exists".
+          skip-existing: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Smoke-install from TestPyPI and run the suite
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+          # TestPyPI's index lags the upload, so the just-published version can
+          # 404 for seconds-to-minutes. Retry for about 2.5 min, then fail loudly.
+          for i in $(seq 1 10); do
+            python -m pip install --index-url https://test.pypi.org/simple/ \
+              --extra-index-url https://pypi.org/simple/ "mcpower==$TAG_VERSION" && break
+            [ "$i" = 10 ] && { echo "::error::mcpower==$TAG_VERSION never appeared on TestPyPI after 10 tries"; exit 1; }
+            echo "TestPyPI not ready (attempt $i) — waiting 15s"; sleep 15
+          done
+          python -m pip install pytest numpy pandas
+          cd "$RUNNER_TEMP" && python -m pytest "$GITHUB_WORKSPACE/ports/py/tests" -q
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [publish-testpypi]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheels-*
+          path: dist/
+
+      - name: Flatten artifacts
+        run: |
+          mkdir -p dist-flat
+          find dist/ -name "*.whl" -exec cp {} dist-flat/ \;
+          echo "Files to upload:"
+          ls -la dist-flat/
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-flat/
+
+  # ── Web (mcpower.app) ────────────────────────────────────────────────────
+  # Production updates only on a release tag, never on a merge to main. The
+  # toolchain mirrors ci.yml's wasm job because deploy-site.sh --production
+  # rebuilds the wasm app from scratch (and aborts on a failed build).
+  web-deploy:
+    name: Deploy to production (mcpower.app)
+    needs: [checks, version-check, e2e-cross, publish-testpypi]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-pack
+      - uses: pnpm/action-setup@v6
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: ports/app/pnpm-lock.yaml
+      - name: Install app deps
+        working-directory: ports/app
+        run: pnpm install --frozen-lockfile
+      - name: Build + deploy to production
+        run: scripts/deploy-site.sh --production
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

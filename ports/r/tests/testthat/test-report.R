@@ -195,6 +195,36 @@ test_that("long form: Diagnostics section is gated — shows only on a threshold
   expect_match(out_bad, "! convergence")
 })
 
+test_that("long form: joint table reads the corrected histogram, n/a when not applicable", {
+  inner <- list(
+    scenario = "default", target_indices = 1L, contrast_pairs = list(),
+    sample_sizes = 100L, n = 100L, n_sims = 200L,
+    power_uncorrected = list(0.9), power_corrected = list(0.5),
+    ci_uncorrected = list(list(c(0.85, 0.95))), ci_corrected = list(list(c(0.45, 0.55))),
+    convergence_rate = 1.0,
+    boundary_hit_rate_tau_zero = 0.0, boundary_hit_rate_high_tau = 0.0,
+    estimator_extras = list(estimator = "ols"),
+    overall_significant_rate = NULL, overall_significant_ci = NULL,
+    success_count_histogram_uncorrected = c(0L, 200L),
+    success_count_histogram_corrected = c(200L, 0L))
+  meta <- list(
+    effect_names = "x1", effect_sizes = list(0.5), factors = list(),
+    estimator = "ols", alpha = 0.05, correction = "bonferroni",
+    target_power = 80, formula = "y ~ x1",
+    effect_skeleton = list(list(kind = "intercept"),
+                           list(kind = "continuous", predictor = "x1")))
+  out <- paste(capture.output(print(summary(
+    mcpower:::.make_result(inner, meta, "find_power")))), collapse = "\n")
+  joint <- sub(".*Joint significance distribution", "", out)
+  expect_match(joint, "\n0 +100(\\.0)?%")
+  expect_match(joint, "\n1 +0(\\.0)?%")
+
+  inner$corrected_not_applicable <- TRUE
+  out_na <- paste(capture.output(print(summary(
+    mcpower:::.make_result(inner, meta, "find_power")))), collapse = "\n")
+  expect_match(out_na, "Joint significance distribution: n/a", fixed = TRUE)
+})
+
 # ── OR (odds-ratio) readout for logit-outcome models ────────────────
 # Mirrors Python test_report_helpers.py OR tests: a logit model echoes
 # "OR exp(β)" beside each β and the per-test table gains an OR column equal to

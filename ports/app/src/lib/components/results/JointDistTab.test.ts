@@ -23,7 +23,8 @@ function makeTabWithHistogram(histogram: number[]): RunTab {
     convergence_rate: 1.0,
     boundary_hit: [],
     estimator_extras: { estimator: 'ols' },
-    success_count_histogram_uncorrected: histogram,
+    success_count_histogram_uncorrected: [999, 1, 0],
+    success_count_histogram_corrected: histogram,
   };
 
   const spec = {
@@ -229,6 +230,15 @@ describe('JointDistTab', () => {
       ['1', '30.0%', '90.0%'],
       ['2', '60.0%', '60.0%'],
     ]);
+  });
+
+  it('shows n/a when a test has no corrected power', () => {
+    const tab = makeTabWithHistogram([]);
+    (tab.result as PowerResult).corrected_not_applicable = [true, false];
+    const { getByTestId } = render(JointDistTab, { props: { tab } });
+    expect(getByTestId('joint-not-applicable').textContent?.trim()).toBe(
+      'Joint significance distribution: n/a (a test has no corrected power under this correction)',
+    );
   });
 
   it('shows the neutral empty-state message when histogram is empty', () => {

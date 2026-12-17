@@ -438,7 +438,8 @@ pub fn fit_provided_data(
                 p_fit,
             );
             let view =
-                glmm::loop_advanced::fit_on_hinted(&mut mixed[0], &data, Some(&start), hint, opts);
+                glmm::loop_advanced::fit_on_hinted(&mut mixed[0], &data, Some(&start), hint, opts)
+                    .map_err(|e| crate::batch::mixed_fit_error(nrow, e))?;
             // As the hot loop: a fit without SEs (`se_unavailable`, every t²
             // NaN) is not converged.
             let diag = view.diagnostics();
@@ -463,7 +464,7 @@ pub fn fit_provided_data(
                 statistic,
                 converged,
                 variance_components,
-                fit.dispersion, // ≡ 1.0 for binomial/Poisson (dispersion fixed)
+                fit.dispersion(), // ≡ 1.0 for binomial/Poisson (dispersion fixed)
                 re_corr,
                 pinned,
                 None,
@@ -486,6 +487,7 @@ pub fn fit_provided_data(
                 irls_var_diag: &mut ws.irls_var_diag,
                 irls_t_sq: &mut ws.irls_t_sq,
                 irls_u_scratch: &mut ws.irls_u_scratch,
+                irls_broken: &mut ws.irls_broken,
                 irls_xtwx: ws.irls_xtwx.as_mut(),
                 irls_xtwz: &mut ws.irls_xtwz,
                 irls_l: ws.irls_l.as_mut(),
@@ -599,7 +601,8 @@ pub fn fit_provided_data(
                 start.as_ref(),
                 start.as_ref().and(hint),
                 &opts,
-            );
+            )
+            .map_err(|e| crate::batch::mixed_fit_error(nrow, e))?;
             let converged = view.converged();
             let pinned = view.diagnostics().pinned_components;
             let betas = view.betas()[..p_fit].to_vec();
@@ -644,7 +647,7 @@ pub fn fit_provided_data(
                 statistic,
                 converged,
                 variance_components,
-                fit.dispersion, // σ̂² (NaN on a degenerate LMM fit — varcorr is then empty too)
+                fit.dispersion(), // σ̂² (NaN on a degenerate LMM fit — varcorr is then empty too)
                 re_corr,
                 pinned,
                 satt_df,
@@ -702,40 +705,29 @@ pub fn fit_provided_data(
 }
 
 /// Unpack a mixed-model `Fit`'s RE (co)variance into introspect's
-/// `(variance_components, re_corr)`. `fit.varcorr` holds one vech-packed
-/// COLUMN-MAJOR LOWER-TRIANGULAR block D̂ = σ̂²·Λ̂Λ̂' per grouping (primary, then
-/// extras in declaration order). For a q×q block the diagonal (j,j) sits at vech
-/// index `j·q − j(j−1)/2` and off-diagonal (r,c) with c < r at
-/// `c·q − c(c−1)/2 + (r−c)`.
+/// `(variance_components, re_corr)`. `fit.varcorr(g)` is grouping `g`'s q×q
+/// block D̂ = σ̂²·Λ̂Λ̂', row-major, groupings in declaration order (primary, then
+/// extras).
 ///
-/// `variance_components` = every block's diagonal in declaration order (order
-/// [primary diag, extras…] mirrors generation.rs `n_variance_components`);
-/// `re_corr` = the PRIMARY block's off-diagonals as correlations, vech
-/// column-major (empty when q_p == 1). Both are empty on a degenerate fit
-/// (`fit.varcorr` is empty when the LMM/GLMM fit has no finite endpoint).
+/// `variance_components` = every block's diagonal `D̂[j][j]` in declaration
+/// order (order [primary diag, extras…] mirrors generation.rs
+/// `n_variance_components`); `re_corr` = the PRIMARY block's off-diagonals as
+/// correlations `D̂[r][c] / √(D̂[r][r]·D̂[c][c])`, in vech column-major order
+/// (column c, then rows r > c; empty when q_p == 1). A fit with no finite
+/// endpoint reports NaN entries.
 fn unpack_varcorr(fit: &glmm::Fit) -> (Vec<f64>, Vec<f64>) {
-    // Block length L = q(q+1)/2 ⇒ q = (√(8L+1) − 1)/2.
-    let vech_q = |len: usize| -> usize { (((8 * len + 1) as f64).sqrt() as usize - 1) / 2 };
-    // vech index of diagonal (j,j) in a column-major lower-tri q×q block. The
-    // triangular offset is written `(j·j − j)/2` (equal to j(j−1)/2 but computed
-    // so `j == 0` never underflows the usize `j − 1`).
-    let diag_idx = |j: usize, q: usize| j * q - (j * j - j) / 2;
     let mut variance_components = Vec::new();
-    for block in &fit.varcorr {
-        let q = vech_q(block.len());
-        for j in 0..q {
-            variance_components.push(block[diag_idx(j, q)]);
-        }
-    }
     let mut re_corr = Vec::new();
-    if let Some(block) = fit.varcorr.first() {
-        let q = vech_q(block.len());
-        let diag = |j: usize| block[diag_idx(j, q)];
-        for c in 0..q {
-            for r in (c + 1)..q {
-                let den = (diag(r) * diag(c)).sqrt();
-                let off = block[diag_idx(c, q) + (r - c)];
-                re_corr.push(if den > 0.0 { off / den } else { 0.0 });
+    for g in 0..fit.n_groupings() {
+        let q = fit.n_re(g);
+        let cov = fit.varcorr(g);
+        variance_components.extend((0..q).map(|j| cov[j * q + j]));
+        if g == 0 {
+            for c in 0..q {
+                for r in (c + 1)..q {
+                    let den = (cov[r * q + r] * cov[c * q + c]).sqrt();
+                    re_corr.push(if den > 0.0 { cov[r * q + c] / den } else { 0.0 });
+                }
             }
         }
     }
@@ -1619,7 +1611,7 @@ mod tests {
             let expected: Vec<f64> = spec
                 .target_indices
                 .iter()
-                .map(|&t| stable.coef_df[t as usize])
+                .map(|&t| stable.coef_df()[t as usize])
                 .collect();
 
             assert_eq!(r.df_per_target.len(), expected.len(), "{relation:?}");

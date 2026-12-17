@@ -48,7 +48,7 @@ A **pairwise contrast** tests whether two specific factor levels differ — grou
 
 You can request contrasts two ways. Name a specific pair — `("treatment[B]", "treatment[A]")` — and MCPower powers just that comparison. Or request **post-hoc** comparisons for a factor, which power *all* pairs of its levels at once (the C(k,2) comparisons among k levels); pair these with the **Tukey HSD** [[concepts/multiple-testing#available-corrections|correction]], which is built for exactly this all-pairs case. Each contrast joins the correction family, so every comparison you add raises the bar on the rest.
 
-Both kinds are available for linear models fitted with OLS only. A logistic, Poisson or mixed-effects analysis that requests a contrast stops with an error.
+Named contrasts are available for linear models and for binary (logistic or probit) and Poisson models; on a binary or Poisson model the contrast is tested with a Wald z. Post-hoc comparisons are available for linear models only. A mixed-effects analysis that requests either kind stops with an error.
 
 ## Power, not just p-values
 

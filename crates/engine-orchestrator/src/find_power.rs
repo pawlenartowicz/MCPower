@@ -180,8 +180,8 @@ pub(crate) fn factor_preflight_sample_size(spec: &SimulationSpec, grid: &[usize]
 /// contrasts whose both sides are cluster-level) count. Crossed and nested
 /// GLMMs, which use the Wald z, count their primary clusters and were not part
 /// of that calibration.
-/// Contrasts are OLS-only at batch entry today, so for a GLMM only marginals
-/// reach this check.
+/// A GLMM run refuses contrasts at batch entry, so only marginals reach this
+/// check.
 /// A `df_method` the design refuses is reported by the run itself, not here.
 /// `grid` is ascending; a single-N power run passes a one-element slice.
 pub(crate) fn small_cluster_glmm_warning(spec: &SimulationSpec, grid: &[usize]) -> Option<String> {

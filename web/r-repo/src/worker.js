@@ -3,7 +3,7 @@
 // flat _R<m>-suffixed asset names. Stateless; edge-cached by request path.
 //
 // Release resolution: list-and-filter (per_page=100), pick the highest-semver
-// r-* tag. (KV is optional hardening — Appendix A of the impl plan.)
+// vX.Y.Z tag. (KV is optional hardening — Appendix A of the impl plan.)
 // Linux /src/contrib negotiation is added in Phase 3.
 
 const API = "https://api.github.com";
@@ -14,7 +14,8 @@ function ghHeaders(env) {
   return h;
 }
 
-// Highest-semver r-X.Y.Z release (non-latest, so /releases/latest is unusable).
+// Highest-semver vX.Y.Z release. Not /releases/latest: Latest moves only once the
+// desktop installers are on a release, which can lag the R binaries.
 async function resolveRelease(env, ctx) {
   const cache = caches.default;
   const key = new Request("https://r.mcpower.app/__release.json");
@@ -26,14 +27,14 @@ async function resolveRelease(env, ctx) {
   const rels = await res.json();
   const cmp = (a, b) => a.map(Number).reduce((acc, n, i) => acc || n - Number(b[i]), 0);
   const r = rels
-    .filter((x) => /^r-\d+\.\d+\.\d+$/.test(x.tag_name) && !x.draft)
-    .map((x) => ({ rel: x, v: x.tag_name.slice(2).split(".") }))
+    .filter((x) => /^v\d+\.\d+\.\d+$/.test(x.tag_name) && !x.draft)
+    .map((x) => ({ rel: x, v: x.tag_name.slice(1).split(".") }))
     .sort((a, b) => cmp(b.v, a.v))[0];
-  if (!r) throw new Error("no r-* release");
+  if (!r) throw new Error("no vX.Y.Z release");
 
   const out = {
     tag: r.rel.tag_name,
-    version: r.rel.tag_name.slice(2),
+    version: r.rel.tag_name.slice(1),
     // asset name -> browser_download_url
     assets: Object.fromEntries(r.rel.assets.map((a) => [a.name, a.browser_download_url])),
   };

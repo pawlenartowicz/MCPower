@@ -29,6 +29,7 @@ pub mod mixed_workspace;
 pub mod posthoc;
 pub mod rng;
 pub mod scenarios;
+mod simd_math;
 pub mod spec;
 pub mod standardized;
 #[cfg(test)]

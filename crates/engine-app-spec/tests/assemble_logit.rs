@@ -82,19 +82,26 @@ fn assemble_logit_forwards_report_overall() {
     );
 }
 
-// Contrasts are OLS-only (the GLM fit has no contrast statistic), so a logit
-// contrast is refused when the spec is built rather than by the run.
+// A named contrast on an unclustered logit reaches the contract as a
+// Contrast target over the two design positions.
 #[test]
-fn assemble_logit_refuses_contrasts() {
+fn assemble_logit_keeps_contrasts() {
     let AppSpec::Logit(mut logit) = sample_logit_spec(0.3) else {
         panic!("expected AppSpec::Logit");
     };
     logit.contrasts = vec![("x1".into(), "x2".into())];
-    let err = engine_app_spec::assemble_spec(&AppSpec::Logit(logit)).unwrap_err();
+    let contracts = engine_app_spec::assemble_spec(&AppSpec::Logit(logit)).unwrap();
+    // x1 and x2 sit at design positions 1 and 2 (0 is the intercept).
     assert!(
-        err.to_string()
-            .starts_with("contrasts ('x1 vs x2') are available for OLS models only"),
-        "{err}"
+        contracts[0].test.targets.iter().any(|t| matches!(
+            t,
+            engine_contract::TestTarget::Contrast {
+                positive: 1,
+                negative: 2
+            }
+        )),
+        "{:?}",
+        contracts[0].test.targets
     );
 }
 

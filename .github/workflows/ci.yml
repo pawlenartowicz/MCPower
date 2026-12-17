@@ -9,7 +9,7 @@ on:
     branches: [main, dev]
   pull_request:
     branches: [main]
-  # Reusable entry: release-py / release-app / release-web invoke this whole
+  # Reusable entry: release.yml invokes this whole
   # matrix as a single gate job. Additive — the push/PR triggers above still run
   # directly, so branch-protection job names ("Rust engine", etc.) stay stable.
   workflow_call:

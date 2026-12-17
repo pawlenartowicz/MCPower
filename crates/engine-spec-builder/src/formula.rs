@@ -11,7 +11,7 @@
 //! in step 4, so neither reaches the fixed-effect parser as a bare syntax error.
 
 use crate::error::SpecError;
-use regex::Regex;
+use regex_lite::Regex;
 use serde::Serialize;
 use std::sync::LazyLock;
 

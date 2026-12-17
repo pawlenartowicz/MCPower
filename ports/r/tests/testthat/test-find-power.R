@@ -461,3 +461,18 @@ test_that("counts below 1 are an R error, not a session abort", {
   expect_error(fss(from_size = 50, to_size = 100, by = 10, n_sims = -3L),
                "n_sims must be a positive integer, got -3", fixed = TRUE)
 })
+
+test_that("a named contrast runs on unclustered logit and Poisson models", {
+  for (family in c("logit", "poisson")) {
+    m <- MCPower$new("y ~ x1 + group", family = family)
+    m$set_variable_type("group=(factor,0.34,0.33,0.33)")
+    m$set_effects("x1=0.3, group[2]=0.4, group[3]=0.8")
+    if (family == "logit") m$set_baseline_probability(0.3) else m$set_baseline_rate(2.0)
+    res <- m$find_power(200, target_test = "x1, group[2] vs group[3]", n_sims = 50L,
+                        seed = 2137L, verbose = FALSE, progress_callback = FALSE)
+    expect_length(res$contrast_pairs, 1L)
+    row <- as.numeric(res$power_uncorrected[[1]])
+    expect_length(row, length(res$target_indices) + 1L)
+    expect_true(all(row >= 0 & row <= 1), label = family)
+  }
+})

@@ -1,3 +1,10 @@
+# mcpower 1.6.1
+
+* Named pairwise contrasts now run on logit, probit and Poisson models without clustering, tested with a Wald *z*. Mixed models still refuse contrasts, and post-hoc comparisons stay linear-only.
+* Fits come from glmm 0.10.0. Most results move by round-off. Satterthwaite df of linear mixed models now come from exact derivatives; most move by less than 1e-4. A mixed model too large for the sparse factorization now stops with an error naming the sample size.
+* Faster data generation on linear and binary models (4–17% faster per run in the benchmark cases), with identical results.
+* The long report's joint significance distribution now applies the multiple-testing correction. It was shown uncorrected. A test with no corrected power under the chosen correction shows n/a.
+
 # mcpower 1.6.0
 
 * The `doomer` preset is now `pessimistic`, and sensitivity analysis is now robustness analysis. Pass `"pessimistic"` wherever you passed `"doomer"`: in `scenarios =` and in `set_scenario_configs()`. Results label the preset `pessimistic`; the numbers are unchanged. `"doomer"` is no longer a preset, so a script that still configures it gets a custom scenario that starts from `optimistic`.

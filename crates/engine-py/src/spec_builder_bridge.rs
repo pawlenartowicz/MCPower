@@ -379,7 +379,7 @@ fn map_spec_error(e: SpecError) -> PyErr {
         | SpecError::TestFormulaDropsSlopeVariable { .. }
         | SpecError::TestFormulaRandomEffect { .. }
         | SpecError::PosthocRequiresOls { .. }
-        | SpecError::ContrastRequiresOls { .. }
+        | SpecError::ContrastOnMixedModel { .. }
         | SpecError::DfMethodNotDefined(_)
         | SpecError::ContractRule(_)
         | SpecError::DuplicateUploadColumn { .. }

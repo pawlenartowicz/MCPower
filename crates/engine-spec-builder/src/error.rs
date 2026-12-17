@@ -41,15 +41,12 @@ pub enum SpecError {
         "post-hoc comparisons ('all-contrasts') are available for OLS models only; this model is {model}. Test the factor's dummies instead, e.g. target_test = '{example}'"
     )]
     PosthocRequiresOls { model: String, example: String },
-    /// A named contrast (`'f[2] vs f[3]'`) on a model that is not OLS.
+    /// A named contrast (`'f[2] vs f[3]'`) on a mixed model. `example` lists
+    /// the factor's dummies.
     #[error(
-        "contrasts ('{contrast}') are available for OLS models only; this model is {model}. Test the factor's dummies instead, e.g. target_test = '{example}'"
+        "contrasts ('{contrast}') are available for linear, binary and count models, not for mixed models. Test the factor's dummies instead, e.g. target_test = '{example}'"
     )]
-    ContrastRequiresOls {
-        contrast: String,
-        model: String,
-        example: String,
-    },
+    ContrastOnMixedModel { contrast: String, example: String },
     #[error(
         "predictor '{name}' is not a factor; post-hoc pairwise tests require a factor predictor"
     )]
