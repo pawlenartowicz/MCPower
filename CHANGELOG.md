@@ -4,6 +4,11 @@ All notable user-facing changes to MCPower are recorded here. The format
 follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Python, R, the
 desktop app and the web app release together under one version.
 
+## [1.6.2] — 2026-12-19
+
+### Fixed
+- **The R package builds on Windows again.** Version 1.6.1 shipped without a Windows R binary, so `install.packages()` from r.mcpower.app found no package there.
+
 ## [1.6.1] — 2026-12-17
 
 ### Added

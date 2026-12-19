@@ -1,3 +1,7 @@
+# mcpower 1.6.2
+
+* The R package builds on Windows again. Version 1.6.1 shipped without a Windows R binary, so `install.packages()` from r.mcpower.app found no package there.
+
 # mcpower 1.6.1
 
 * Named pairwise contrasts now run on logit, probit and Poisson models without clustering, tested with a Wald *z*. Mixed models still refuse contrasts, and post-hoc comparisons stay linear-only.
