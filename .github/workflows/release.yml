@@ -1,24 +1,24 @@
 name: Release
 
-# One tag, one release: `vX.Y.Z` ships every port at that version. Python goes to
-# PyPI; the desktop installers and the R binaries go to one GitHub Release (the R
-# binaries are served from it by the Worker at r.mcpower.app, web/r-repo); the
-# web app deploys to mcpower.app.
+# One tag, one release: `vX.Y.Z` ships every port at that version. Three stages:
+#   1. test:    the CI matrix, the app on Windows/macOS, cross-browser e2e
+#   2. build:   installers, R binaries, Python wheels, web app, kept as artifacts
+#   3. publish: only when every build passed. TestPyPI first; once the suite
+#               passes against it, the GitHub Release (installers + R binaries,
+#               served by the Worker at r.mcpower.app, web/r-repo), PyPI and
+#               mcpower.app.
+#
+# So a failed build publishes nothing, and the tag can be fixed and reused.
 #
 # One workflow, not one per port: each port gates on ci.yml, whose concurrency
 # group is keyed on github.ref alone, so several workflows firing on the same tag
 # would cancel each other's CI run. Here ci.yml runs once.
 #
-# TestPyPI goes first: every other publish (GitHub Release, R binaries, PyPI,
-# mcpower.app) waits until the wheels are on test.pypi.org and pass the suite
-# when installed from there.
-#
 # PyPI and TestPyPI trusted publishing match on repo + this workflow's filename
 # (release.yml) + the job's environment (`pypi` / `testpypi`).
 #
-# workflow_dispatch builds the desktop installers without publishing anything (a
-# dry run): every job that publishes runs on a tag only, and tauri-action only
-# builds when it gets no tag.
+# workflow_dispatch is a dry run: it tests and builds everything, and publishes
+# nothing (the publish jobs run on a tag only).
 
 on:
   push:
@@ -33,7 +33,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ── Gates ────────────────────────────────────────────────────────────────
@@ -49,49 +49,39 @@ jobs:
     name: App cross-platform (Win/macOS)
     uses: ./.github/workflows/app-cross-platform.yml
 
-  # Every port's version file must equal the tag. tauri names the release from
-  # the tag but the installer files from tauri.conf.json, so a missed bump would
-  # otherwise ship v1.2.0 holding MCPower_1.0.0_* assets.
+  # Every port's version file must equal the tag. The release is named
+  # from the tag but the installer files from tauri.conf.json, so a missed bump
+  # would otherwise ship v1.2.0 holding MCPower_1.0.0_* assets.
   version-check:
     name: Verify tag matches every port version
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - name: Check version consistency
         run: |
-          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
-          echo "Tag version: $TAG_VERSION"
-          fail=0
-          check() {
-            echo "$1: $2"
-            if [ "$2" != "$TAG_VERSION" ]; then
-              echo "::error::$1 version ($2) does not match the tag ($TAG_VERSION)"
-              fail=1
-            fi
-          }
-          check Cargo.toml "$(sed -n 's/^version = "\([^"]*\)".*/\1/p' Cargo.toml | head -1)"
-          check ports/py/pyproject.toml "$(sed -n 's/^version = "\([^"]*\)".*/\1/p' ports/py/pyproject.toml | head -1)"
-          check ports/r/DESCRIPTION "$(sed -n 's/^[Vv]ersion:[[:space:]]*//p' ports/r/DESCRIPTION)"
-          check ports/app/src-tauri/tauri.conf.json "$(jq -r .version ports/app/src-tauri/tauri.conf.json)"
-          check ports/app/package.json "$(jq -r .version ports/app/package.json)"
-          check ports/wasm/package.json "$(jq -r .version ports/wasm/package.json)"
-          exit $fail
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            scripts/version.py --check "${GITHUB_REF_NAME#v}"
+          else
+            scripts/version.py --check
+          fi
 
   # Cross-browser UI gate for the web deploy: firefox + webkit only (chromium is
   # covered by the checks matrix). Mocked engine (VITE_E2E seam): UI/CSS/JS
   # coverage, not real WASM.
   e2e-cross:
     name: Cross-browser e2e (firefox + webkit)
-    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
       - uses: pnpm/action-setup@v6
+        timeout-minutes: 5
         with:
           version: 11
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         with:
           node-version: "22"
           cache: pnpm
@@ -108,36 +98,10 @@ jobs:
         env:
           E2E_BROWSERS: firefox,webkit
 
-  # ── GitHub Release (desktop installers + R binaries) ─────────────────────
-  # Created once, with no assets, and NOT Latest: the downloads page resolves the
-  # installers off /releases/latest (no-JS hrefs + an api.github.com fetch), so
-  # the release becomes Latest only in `mark-latest`, after the installers are
-  # uploaded. The build legs only upload to it; two parallel legs creating it
-  # would race.
-  create-release:
-    name: Create release
-    needs: [checks, version-check, publish-testpypi]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Create (or reuse) the release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          draft: false
-          prerelease: false
-          make_latest: false
-          body: |
-            Desktop installers for Windows, macOS and Linux, and prebuilt R binaries.
-            R install:  install.packages("mcpower", repos = "https://r.mcpower.app")
-
+  # ── Build ────────────────────────────────────────────────────────────────
   app:
     name: Build installers (${{ matrix.os }})
-    needs: [checks, checks-xplat, version-check, create-release]
-    # On workflow_dispatch version-check and create-release are skipped (no tag),
-    # hence "did not fail" rather than "succeeded"; the two reusable gates must
-    # be green.
-    if: ${{ always() && needs.checks.result == 'success' && needs.checks-xplat.result == 'success' && !contains(fromJSON('["failure","cancelled"]'), needs.version-check.result) && !contains(fromJSON('["failure","cancelled"]'), needs.create-release.result) }}
+    needs: [version-check, checks, checks-xplat, e2e-cross]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -152,12 +116,13 @@ jobs:
             args: '--bundles deb,rpm'
           # Bundles: .msi + .exe (NSIS).
           - os: windows-latest
-            args: ''
+            args: '--bundles msi,nsis'
           # Universal binary so one .dmg runs on Apple Silicon + Intel.
           - os: macos-latest
-            args: '--target universal-apple-darwin'
+            args: '--target universal-apple-darwin --bundles dmg'
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       # Same Tauri system-dep list as ci.yml's rust job (webkit2gtk-4.1 is the
       # Tauri v2 / 22.04 pair).
@@ -174,6 +139,7 @@ jobs:
             libssl-dev
 
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
 
       # The runner's native arch is aarch64; add the Intel slice for the
       # universal-apple-darwin build.
@@ -182,54 +148,44 @@ jobs:
         run: rustup target add x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 5
 
       - uses: pnpm/action-setup@v6
+        timeout-minutes: 5
         with:
           version: 11
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         with:
           node-version: "22"
           cache: pnpm
           cache-dependency-path: ports/app/pnpm-lock.yaml
 
-      # tauri-action runs `tauri build` (which runs beforeBuildCommand: pnpm
-      # build), but does NOT install deps — do that here first.
       - name: Install app deps
         working-directory: ports/app
         run: pnpm install --frozen-lockfile
 
-      - uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          projectPath: ports/app
-          args: ${{ matrix.args }}
-          # On a tag push these name the release create-release made, and the
-          # installers are uploaded to it; on workflow_dispatch they resolve to ''
-          # and tauri-action only builds.
-          tagName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseName: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || '' }}
-          releaseDraft: false
-          prerelease: false
+      - name: Build installers
+        working-directory: ports/app
+        run: pnpm tauri build ${{ matrix.args }}
 
-  # The installers are on the release now, so the downloads page can point at it.
-  mark-latest:
-    name: Mark release Latest
-    needs: [app]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Mark Latest
-        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --latest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-app-${{ matrix.os }}
+          if-no-files-found: error
+          path: |
+            target/release/bundle/*/*.deb
+            target/release/bundle/*/*.rpm
+            target/release/bundle/*/*.msi
+            target/release/bundle/*/*.exe
+            target/universal-apple-darwin/release/bundle/dmg/*.dmg
 
   # Asset names carry the R minor (_R<m>): GitHub's asset namespace is flat, so
   # the 4.4 and 4.5 builds would otherwise collide on one mcpower_X.Y.Z.zip. The
   # suffix also tells the Worker which minors this release built.
   r-build:
     name: Build R ${{ matrix.plat }} R-${{ matrix.r }}
-    needs: [create-release]
+    needs: [version-check, checks, checks-xplat, e2e-cross]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -242,12 +198,15 @@ jobs:
           - { os: macos-latest,   r: oldrel,  plat: mac, ext: tgz, pkgtype: mac.binary }
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - uses: r-lib/actions/setup-r@v2
+        timeout-minutes: 5
         with:
           r-version: ${{ matrix.r }}
 
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
 
       # extendr on Windows builds the x86_64-pc-windows-gnu target against the
       # Rtools gcc toolchain that setup-r installs.
@@ -257,6 +216,7 @@ jobs:
         run: rustup target add x86_64-pc-windows-gnu
 
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 5
 
       # R CMD INSTALL's final step byte-compiles + lazy-loads the package, which
       # needs every load-time dependency present: the four Imports AND tibble —
@@ -283,16 +243,13 @@ jobs:
       # so PACKAGES references the path the Worker reconstructs — the _R<m> suffix
       # is added only for the flat GitHub asset upload, AFTER indexing.
       - name: Stage + index
-        id: stage
         shell: bash
         run: |
-          VER="${GITHUB_REF#refs/tags/v}"
+          VER=$(sed -n 's/^Version: *\([0-9.]*\).*/\1/p' ports/r/DESCRIPTION)
           # Backslash-free on purpose: a regex like sub("\\..*",…) loses one
           # backslash through YAML->bash->Rscript and R then aborts on the illegal
           # `\.` escape. strsplit(fixed=TRUE) needs no escape. minor "5.1" -> "5".
           MINOR=$(Rscript -e 'cat(R.version$major, strsplit(R.version$minor, ".", fixed=TRUE)[[1]][1], sep=".")')
-          echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
           # The binary archive R CMD INSTALL --build wrote into the CWD:
           BIN=$(ls mcpower_${VER}*.${{ matrix.ext }})
           mkdir -p idx
@@ -304,15 +261,11 @@ jobs:
           cp "idx/PACKAGES.gz" "out/PACKAGES.${{ matrix.plat }}-${MINOR}.gz"
           ls -la out
 
-      - name: Upload assets to the release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.ref_name }}
-          make_latest: false   # Latest is mark-latest's job, after the installers
-          files: |
-            out/mcpower_${{ steps.stage.outputs.ver }}_R${{ steps.stage.outputs.minor }}.${{ matrix.ext }}
-            out/PACKAGES.${{ matrix.plat }}-${{ steps.stage.outputs.minor }}
-            out/PACKAGES.${{ matrix.plat }}-${{ steps.stage.outputs.minor }}.gz
+          name: release-r-${{ matrix.plat }}-${{ matrix.r }}
+          if-no-files-found: error
+          path: out/*
 
   # Linux legs run INSIDE a glibc-2.28 container (manylinux_2_28 = AlmaLinux 8), so
   # they provision R+Rust themselves rather than using r-lib/actions/setup-r. They
@@ -326,7 +279,7 @@ jobs:
   # page (/download/linux/...). Both minors are still built and uploaded here.
   r-build-linux:
     name: Build R linux R-${{ matrix.r }}
-    needs: [create-release]
+    needs: [version-check, checks, checks-xplat, e2e-cross]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     container: quay.io/pypa/manylinux_2_28_x86_64
@@ -339,6 +292,7 @@ jobs:
           - { r: oldrel,  rver: '4.4.3', minor: '4.4' }
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       # Per-minor R from Posit's centos-8 builds — the DISTRO-SPECIFIC packages,
       # which link glibc 2.28. (The portable Posit builds need glibc >= 2.34 and
@@ -351,14 +305,15 @@ jobs:
           /opt/R/${{ matrix.rver }}/bin/R --version
 
       - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
       - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 5
 
       - name: Build binary + index
-        id: stage
         shell: bash
         run: |
           export PATH="/opt/R/${{ matrix.rver }}/bin:$PATH"
-          VER="${GITHUB_REF#refs/tags/v}"
+          VER=$(sed -n 's/^Version: *\([0-9.]*\).*/\1/p' ports/r/DESCRIPTION)
           MINOR="${{ matrix.minor }}"
           # All load-time deps must be present for R CMD INSTALL's lazy-load test:
           # the four Imports AND tibble (NAMESPACE `importFrom(tibble, as_tibble)`
@@ -376,21 +331,15 @@ jobs:
           cp "idx/mcpower_${VER}.tar.gz" "out/mcpower_${VER}_linux_x86_64_R${MINOR}.tar.gz"
           cp "idx/PACKAGES"    "out/PACKAGES.src-${MINOR}"
           cp "idx/PACKAGES.gz" "out/PACKAGES.src-${MINOR}.gz"
-          echo "ver=$VER" >> "$GITHUB_OUTPUT"
-          echo "minor=$MINOR" >> "$GITHUB_OUTPUT"
           ls -la out
 
-      - name: Upload assets to the release
-        uses: softprops/action-gh-release@v2
+      - uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.ref_name }}
-          make_latest: false
-          files: |
-            out/mcpower_${{ steps.stage.outputs.ver }}_linux_x86_64_R${{ steps.stage.outputs.minor }}.tar.gz
-            out/PACKAGES.src-${{ steps.stage.outputs.minor }}
-            out/PACKAGES.src-${{ steps.stage.outputs.minor }}.gz
+          name: release-r-linux-${{ matrix.r }}
+          if-no-files-found: error
+          path: out/*
 
-  # ── PyPI ─────────────────────────────────────────────────────────────────
+  # Python wheels:
   #   * abi3 (abi3-py310) means ONE wheel per platform, not a per-Python matrix.
   #   * The engine crates live OUTSIDE ports/py (pyproject `manifest-path` reaches
   #     `../../crates`). cibuildwheel mounts only the package dir; maturin-action
@@ -400,8 +349,9 @@ jobs:
   #     without extra `[tool.maturin] include` work, and PyPI doesn't require one.
   py-wheels:
     name: Build & test wheel (${{ matrix.target }} on ${{ matrix.os }})
-    needs: [checks, version-check]
+    needs: [version-check, checks, checks-xplat, e2e-cross]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -416,8 +366,10 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - uses: actions/setup-python@v5
+        timeout-minutes: 5
         with:
           python-version: '3.12'
 
@@ -471,13 +423,58 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-${{ matrix.os }}-${{ matrix.target }}
+          if-no-files-found: error
           path: ports/py/dist/*.whl
 
+  web-build:
+    name: Build web app
+    needs: [version-check, checks, checks-xplat, e2e-cross]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        timeout-minutes: 5
+      - uses: dtolnay/rust-toolchain@stable
+        timeout-minutes: 5
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        timeout-minutes: 5
+      - uses: taiki-e/install-action@v2
+        timeout-minutes: 5
+        with:
+          tool: wasm-pack
+      - uses: pnpm/action-setup@v6
+        timeout-minutes: 5
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        timeout-minutes: 5
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: ports/app/pnpm-lock.yaml
+      - name: Install app deps
+        working-directory: ports/app
+        run: pnpm install --frozen-lockfile
+      - name: Build
+        working-directory: ports/app
+        run: pnpm build:wasm-app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: web-app
+          if-no-files-found: error
+          path: ports/app/dist
+
+  # ── Publish ──────────────────────────────────────────────────────────────
   # TestPyPI gate: publish to test.pypi.org, then install from the index and run
-  # the full suite before the real PyPI publish.
+  # the full suite before anything goes public. It needs every build, so a failed
+  # build stops here. TestPyPI keeps the first wheel uploaded for a version
+  # (skip-existing), so once this job has uploaded, a code fix needs a new version.
   publish-testpypi:
     name: Publish to TestPyPI (gate)
-    needs: [py-wheels]
+    needs: [app, r-build, r-build-linux, py-wheels, web-build]
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     environment: testpypi
     permissions:
@@ -487,28 +484,24 @@ jobs:
       # Checkout FIRST — the smoke step runs the suite from
       # $GITHUB_WORKSPACE/ports/py/tests; checkout's clean would wipe dist/.
       - uses: actions/checkout@v4
+        timeout-minutes: 5
 
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
-          path: dist/
-
-      - name: Flatten artifacts
-        run: |
-          mkdir -p dist-flat
-          find dist/ -name "*.whl" -exec cp {} dist-flat/ \;
-          echo "Files to upload:"
-          ls -la dist-flat/
+          path: dist
+          merge-multiple: true
 
       - name: Publish to TestPyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
-          packages-dir: dist-flat/
+          packages-dir: dist/
           # A re-run of the same version must not hard-fail on "file already exists".
           skip-existing: true
 
       - uses: actions/setup-python@v5
+        timeout-minutes: 5
         with:
           python-version: '3.12'
 
@@ -527,6 +520,33 @@ jobs:
           python -m pip install pytest numpy pandas
           cd "$RUNNER_TEMP" && python -m pytest "$GITHUB_WORKSPACE/ports/py/tests" -q
 
+  # gh uploads the files to a draft and publishes it once they are all there, so
+  # the downloads page (/releases/latest) and the R Worker never see a partial one.
+  publish-release:
+    name: Publish GitHub Release
+    needs: [publish-testpypi]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: |
+            Desktop installers for Windows, macOS and Linux, and prebuilt R binaries.
+            R install:  install.packages("mcpower", repos = "https://r.mcpower.app")
+        run: |
+          # upload-artifact keeps the bundle subfolders (deb/, msi/, ...), hence find.
+          mapfile -t files < <(find assets -type f)
+          printf '%s\n' "${files[@]}"
+          gh release create "$GITHUB_REF_NAME" "${files[@]}" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --latest --title "$GITHUB_REF_NAME" --notes "$NOTES"
+
   publish-pypi:
     name: Publish to PyPI
     needs: [publish-testpypi]
@@ -539,51 +559,37 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: wheels-*
-          path: dist/
-
-      - name: Flatten artifacts
-        run: |
-          mkdir -p dist-flat
-          find dist/ -name "*.whl" -exec cp {} dist-flat/ \;
-          echo "Files to upload:"
-          ls -la dist-flat/
+          path: dist
+          merge-multiple: true
 
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
-          packages-dir: dist-flat/
+          packages-dir: dist/
 
-  # ── Web (mcpower.app) ────────────────────────────────────────────────────
-  # Production updates only on a release tag, never on a merge to main. The
-  # toolchain mirrors ci.yml's wasm job because deploy-site.sh --production
-  # rebuilds the wasm app from scratch (and aborts on a failed build).
+  # Production updates only on a release tag, never on a merge to main.
   web-deploy:
     name: Deploy to production (mcpower.app)
-    needs: [checks, version-check, e2e-cross, publish-testpypi]
+    needs: [publish-testpypi]
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: wasm-pack
+        timeout-minutes: 5
       - uses: pnpm/action-setup@v6
+        timeout-minutes: 5
         with:
           version: 11
       - uses: actions/setup-node@v4
+        timeout-minutes: 5
         with:
           node-version: "22"
-          cache: pnpm
-          cache-dependency-path: ports/app/pnpm-lock.yaml
-      - name: Install app deps
-        working-directory: ports/app
-        run: pnpm install --frozen-lockfile
-      - name: Build + deploy to production
-        run: scripts/deploy-site.sh --production
+      - uses: actions/download-artifact@v4
+        with:
+          name: web-app
+          path: ports/app/dist
+      - name: Deploy to production
+        run: scripts/deploy-site.sh --production --prebuilt
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

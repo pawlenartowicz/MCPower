@@ -14,8 +14,7 @@ function ghHeaders(env) {
   return h;
 }
 
-// Highest-semver vX.Y.Z release. Not /releases/latest: Latest moves only once the
-// desktop installers are on a release, which can lag the R binaries.
+// Highest-semver vX.Y.Z release.
 async function resolveRelease(env, ctx) {
   const cache = caches.default;
   const key = new Request("https://r.mcpower.app/__release.json");

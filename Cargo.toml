@@ -13,8 +13,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "1.6.2"              # single source for the eight internal engine-* crates (all publish=false);
-                              # ports version independently
+version = "1.6.2"              # shared by every crate and port; change it with scripts/version.py
 edition = "2024"
 rust-version = "1.85"          # first release with edition 2024; glmm and its bobyqa set the same floor
 license = "GPL-3.0-or-later"

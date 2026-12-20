@@ -24,7 +24,7 @@ jobs:
             https://examples-book.mcpower.app/ \
             https://r.mcpower.app/src/contrib/PACKAGES
           do
-            code=$(curl -sSL -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 10 --retry-all-errors "$url" || true)
+            code=$(curl -fsSL -o /dev/null -w '%{http_code}' --max-time 20 --retry 2 --retry-delay 10 --retry-all-errors "$url" || true)
             echo "$code $url"
             case "$code" in 2*) ;; *) failed=1; echo "::error::$url returned $code" ;; esac
           done

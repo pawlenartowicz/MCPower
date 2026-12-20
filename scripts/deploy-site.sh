@@ -20,6 +20,7 @@
 # Usage (from anywhere):
 #   scripts/deploy-site.sh                # preview deploy (keyed off the current git branch)
 #   scripts/deploy-site.sh --production   # production deploy → mcpower.app (branch=main)
+#   ... --production --prebuilt           # same, using the ports/app/dist already there
 #
 # wrangler prints the deployment URL (*.pages.dev preview or production) —
 # verify there before/after the custom domain exists.
@@ -45,8 +46,12 @@ if [[ -e "$REPO_ROOT/web/site/online" ]]; then
   exit 1
 fi
 
-echo "==> Building wasm app (wasm-pack + vite)"
-(cd "$REPO_ROOT/ports/app" && pnpm build:wasm-app)
+if [[ "${2:-}" == "--prebuilt" ]]; then
+  [[ -f "$REPO_ROOT/ports/app/dist/index.html" ]] || { echo "deploy-site.sh: --prebuilt, but ports/app/dist has no build" >&2; exit 1; }
+else
+  echo "==> Building wasm app (wasm-pack + vite)"
+  (cd "$REPO_ROOT/ports/app" && pnpm build:wasm-app)
+fi
 
 STAGE="$(mktemp -d)"
 trap 'rm -rf "$STAGE"' EXIT
